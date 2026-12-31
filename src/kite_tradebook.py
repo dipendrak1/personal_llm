@@ -1,4 +1,4 @@
-"""Read-only queries over a user-configured Kite tradebook CSV export."""
+"""Read-only queries over user-configured Kite tradebook CSV exports."""
 
 from __future__ import annotations
 
@@ -123,7 +123,8 @@ def get_kite_trade_history(
     path_value = os.environ.get(TRADEBOOK_PATH_ENV, "").strip()
     if not path_value:
         raise TradebookError(
-            f"{TRADEBOOK_PATH_ENV} is not set. Configure it to your Kite tradebook CSV."
+            f"{TRADEBOOK_PATH_ENV} is not set. Configure it to a Kite tradebook "
+            "CSV or a folder of tradebook CSV exports."
         )
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         raise TradebookError("offset must be a non-negative integer.")
@@ -142,70 +143,97 @@ def get_kite_trade_history(
         raise TradebookError("to_date must be on or after from_date.")
 
     path = Path(path_value).expanduser()
-    try:
-        with path.open("r", encoding="utf-8-sig", newline="") as tradebook_file:
-            reader = csv.DictReader(tradebook_file)
-            columns = _resolve_columns(reader.fieldnames)
-            matching_trades: list[tuple[datetime, dict[str, Any]]] = []
-            for row_number, row in enumerate(reader, start=2):
-                if not any(value and value.strip() for value in row.values() if isinstance(value, str)):
-                    continue
-                timestamp_value = (
-                    (row.get(columns["timestamp"]) or "")
-                    if columns["timestamp"]
-                    else ""
-                )
-                if not timestamp_value and columns["trade_date"]:
-                    timestamp_value = row.get(columns["trade_date"]) or ""
-                    if columns["trade_time"]:
-                        time_value = row.get(columns["trade_time"], "") or ""
-                        if time_value:
-                            timestamp_value = f"{timestamp_value.strip()} {time_value.strip()}"
-                timestamp = _parse_timestamp(timestamp_value, row_number)
+    if path.is_dir():
+        tradebook_paths = sorted(
+            (candidate for candidate in path.glob("*.csv") if candidate.is_file()),
+            key=lambda candidate: candidate.name.casefold(),
+        )
+        if not tradebook_paths:
+            raise TradebookError(
+                "No CSV files found in the configured tradebook folder."
+            )
+    else:
+        tradebook_paths = [path]
 
-                exchange = (row.get(columns["exchange"]) or "").strip().upper()
-                tradingsymbol = (row.get(columns["symbol"]) or "").strip().upper()
-                side = (row.get(columns["side"]) or "").strip().upper()
-                if not exchange or not tradingsymbol or side not in {"BUY", "SELL"}:
-                    raise TradebookError(
-                        f"Invalid exchange, symbol, or transaction type on CSV row {row_number}."
+    matching_trades: list[tuple[datetime, dict[str, Any]]] = []
+    for tradebook_path in tradebook_paths:
+        try:
+            with tradebook_path.open(
+                "r", encoding="utf-8-sig", newline=""
+            ) as tradebook_file:
+                reader = csv.DictReader(tradebook_file)
+                columns = _resolve_columns(reader.fieldnames)
+                for row_number, row in enumerate(reader, start=2):
+                    if not any(
+                        value and value.strip()
+                        for value in row.values()
+                        if isinstance(value, str)
+                    ):
+                        continue
+                    timestamp_value = (
+                        (row.get(columns["timestamp"]) or "")
+                        if columns["timestamp"]
+                        else ""
                     )
+                    if not timestamp_value and columns["trade_date"]:
+                        timestamp_value = row.get(columns["trade_date"]) or ""
+                        if columns["trade_time"]:
+                            time_value = row.get(columns["trade_time"], "") or ""
+                            if time_value:
+                                timestamp_value = (
+                                    f"{timestamp_value.strip()} {time_value.strip()}"
+                                )
+                    timestamp = _parse_timestamp(timestamp_value, row_number)
 
-                qualified_symbol = f"{exchange}:{tradingsymbol}"
-                requested_symbol = symbol.strip().upper()
-                if requested_symbol and requested_symbol not in {
-                    tradingsymbol,
-                    qualified_symbol,
-                }:
-                    continue
-                if start_date and timestamp.date() < start_date:
-                    continue
-                if end_date and timestamp.date() > end_date:
-                    continue
+                    exchange = (row.get(columns["exchange"]) or "").strip().upper()
+                    tradingsymbol = (row.get(columns["symbol"]) or "").strip().upper()
+                    side = (row.get(columns["side"]) or "").strip().upper()
+                    if not exchange or not tradingsymbol or side not in {"BUY", "SELL"}:
+                        raise TradebookError(
+                            "Invalid exchange, symbol, or transaction type "
+                            f"on CSV row {row_number}."
+                        )
 
-                trade = {
-                    "exchange": exchange,
-                    "symbol": tradingsymbol,
-                    "transaction_type": side,
-                    "quantity": _parse_amount(
-                        row.get(columns["quantity"], ""), "quantity", row_number
-                    ),
-                    "price": _parse_amount(
-                        row.get(columns["price"], ""), "price", row_number
-                    ),
-                    "timestamp": timestamp_value.strip(),
-                }
-                if columns["product"]:
-                    product = (row.get(columns["product"]) or "").strip()
-                    if product:
-                        trade["product"] = product
-                matching_trades.append((timestamp, trade))
-    except OSError as exc:
-        raise TradebookError(
-            f"Could not read the file configured by {TRADEBOOK_PATH_ENV}."
-        ) from exc
-    except (csv.Error, UnicodeError) as exc:
-        raise TradebookError("Could not parse the configured tradebook CSV.") from exc
+                    qualified_symbol = f"{exchange}:{tradingsymbol}"
+                    requested_symbol = symbol.strip().upper()
+                    if requested_symbol and requested_symbol not in {
+                        tradingsymbol,
+                        qualified_symbol,
+                    }:
+                        continue
+                    if start_date and timestamp.date() < start_date:
+                        continue
+                    if end_date and timestamp.date() > end_date:
+                        continue
+
+                    trade = {
+                        "exchange": exchange,
+                        "symbol": tradingsymbol,
+                        "transaction_type": side,
+                        "quantity": _parse_amount(
+                            row.get(columns["quantity"], ""), "quantity", row_number
+                        ),
+                        "price": _parse_amount(
+                            row.get(columns["price"], ""), "price", row_number
+                        ),
+                        "timestamp": timestamp_value.strip(),
+                    }
+                    if columns["product"]:
+                        product = (row.get(columns["product"]) or "").strip()
+                        if product:
+                            trade["product"] = product
+                    matching_trades.append((timestamp, trade))
+        except TradebookError as exc:
+            raise TradebookError(f"{tradebook_path.name}: {exc}") from exc
+        except OSError as exc:
+            raise TradebookError(
+                f"Could not read tradebook file '{tradebook_path.name}' configured "
+                f"by {TRADEBOOK_PATH_ENV}."
+            ) from exc
+        except (csv.Error, UnicodeError) as exc:
+            raise TradebookError(
+                f"Could not parse tradebook file '{tradebook_path.name}'."
+            ) from exc
 
     matching_trades.sort(key=lambda item: item[0].replace(tzinfo=None))
     total = len(matching_trades)

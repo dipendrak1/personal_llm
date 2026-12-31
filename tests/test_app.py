@@ -147,6 +147,38 @@ class KiteTradebookTests(unittest.TestCase):
         self.assertFalse(second_page["pagination"]["has_more"])
         self.assertEqual(second_page["pagination"]["total"], 2)
 
+    def test_tradebook_folder_combines_files_before_filtering_and_paging(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            folder = Path(temporary_directory)
+            rows = self.CSV_CONTENT.splitlines()
+            older_trade = rows[1].replace("2026-03-01", "2024-03-01")
+            newer_trade = rows[3].replace("2026-03-03", "2025-03-03")
+            (folder / "2025.csv").write_text(
+                f"{rows[0]}\n{newer_trade}\n", encoding="utf-8"
+            )
+            (folder / "2024.csv").write_text(
+                f"{rows[0]}\n{older_trade}\n", encoding="utf-8"
+            )
+            (folder / "notes.txt").write_text("ignored", encoding="utf-8")
+
+            with patch.dict("os.environ", {"KITE_TRADEBOOK_CSV": str(folder)}):
+                first_page = kite_tradebook.get_kite_trade_history(
+                    symbol="INFY", limit=1
+                )
+                second_page = kite_tradebook.get_kite_trade_history(
+                    symbol="INFY", offset=1, limit=1
+                )
+
+        self.assertEqual(first_page["pagination"]["total"], 2)
+        self.assertTrue(first_page["pagination"]["has_more"])
+        self.assertTrue(
+            first_page["trades"][0]["timestamp"].startswith("2024-03-01")
+        )
+        self.assertFalse(second_page["pagination"]["has_more"])
+        self.assertTrue(
+            second_page["trades"][0]["timestamp"].startswith("2025-03-03")
+        )
+
     def test_reads_kite_console_export_column_names(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             path = Path(temporary_directory) / "kite-export.csv"
@@ -167,6 +199,15 @@ class KiteTradebookTests(unittest.TestCase):
             path.write_text("symbol,price\nINFY,100\n", encoding="utf-8")
             with patch.dict("os.environ", {"KITE_TRADEBOOK_CSV": str(path)}):
                 with self.assertRaisesRegex(kite_tradebook.TradebookError, "missing required columns"):
+                    kite_tradebook.get_kite_trade_history()
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch.dict(
+                "os.environ", {"KITE_TRADEBOOK_CSV": temporary_directory}
+            ):
+                with self.assertRaisesRegex(
+                    kite_tradebook.TradebookError, "No CSV files"
+                ):
                     kite_tradebook.get_kite_trade_history()
 
 
@@ -237,6 +278,7 @@ class MCPIntegrationTests(unittest.TestCase):
 class RoutingTests(unittest.TestCase):
     def test_gemini_stream_request_omits_unsupported_option_and_keeps_context(self) -> None:
         first_request = main.gemini_request_options("hi", [], None)
+        self.assertEqual(first_request["model"], "gemini-3.5-flash-lite")
         self.assertTrue(first_request["stream"])
         self.assertNotIn("extra_body", first_request)
         self.assertNotIn("stream_function_call_arguments", first_request)
@@ -641,6 +683,7 @@ class RoutingTests(unittest.TestCase):
         rendered = output.getvalue()
         self.assertIn("Summary", rendered)
         self.assertIn("Clear", rendered)
+        self.assertIn("COMPLETE", rendered)
         self.assertNotIn("## Summary", rendered)
         self.assertNotIn("**Clear**", rendered)
 

@@ -16,11 +16,12 @@ read-only summary of your Kite holdings.
   `profile`, full `holdings`, and `positions`; `orders` permits only today's
   read-only `all_trades` mode. Margins, order placement/modification, GTT, and
   other modes remain blocked.
-- Historical executions can be searched from a local Kite tradebook CSV.
+- Historical executions can be searched from one local Kite tradebook CSV or
+  a dedicated folder of yearly CSV exports.
   Matching rows and Kite profile/portfolio data are sent to Gemini only when
   needed for the requested analysis.
-- Streamed Gemini replies rendered as readable Markdown panels, cyan user input,
-  and progress logs on stderr.
+- Streamed Gemini replies rendered in colorful Markdown panels with a live
+  status indicator, cyan user input, and progress logs on stderr.
 
 ## Requirements
 
@@ -53,9 +54,11 @@ KITE_TRADEBOOK_CSV=
 
 Keep the real `.env` private and local. The checked-in
 [`.env.example`](./.env.example) contains variable names with empty values
-only. To answer historical trade questions, download your Kite tradebook CSV
-and set `KITE_TRADEBOOK_CSV` to its absolute path in your local `.env`. Keep
-the CSV outside the repository; the model cannot choose a file path.
+only. To answer historical trade questions, set `KITE_TRADEBOOK_CSV` in your
+local `.env` to either one Kite tradebook CSV or a dedicated folder containing
+multiple yearly CSV exports. Folder searches include top-level `.csv` files
+and combine them by trade timestamp. Keep the files outside the repository;
+the model cannot choose a file or folder path.
 The Kite export's `trade_type` and `order_execution_time` columns are supported.
 
 Start the app:
@@ -84,8 +87,8 @@ an exchange-qualified symbol. It reports only values and timestamps returned
 by Kite. If a listing is ambiguous, specify the exchange. Portfolio summaries
 are based on data returned by Kite and do not recommend trades or provide
 personalized investment advice.
-Historical trade dates come from the configured CSV export; current-day fills
-come from Kite's read-only `all_trades` mode.
+Historical trade dates come from the configured CSV export or folder of
+exports; current-day fills come from Kite's read-only `all_trades` mode.
 
 ## Project layout
 
@@ -99,7 +102,7 @@ come from Kite's read-only `all_trades` mode.
   parsing.
 - [`src/kite_auth.py`](./src/kite_auth.py) — secure OS keyring and OAuth storage setup.
 - [`src/kite_tradebook.py`](./src/kite_tradebook.py) — filtered, paginated reads
-  from the configured historical Kite tradebook CSV.
+  from the configured historical Kite tradebook CSV or CSV folder.
 - [`src/weather.py`](./src/weather.py) and [`src/stocks.py`](./src/stocks.py) — provider
   lookups for local MCP tools.
 - [`tests/test_app.py`](./tests/test_app.py) — mocked unit and MCP integration tests.

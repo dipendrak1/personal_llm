@@ -4,12 +4,31 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import Any, Literal
 
 from rich.console import Console
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.panel import Panel
+from rich.status import Status
+from rich.text import Text
+from rich.theme import Theme
+
+
+RESPONSE_THEME = Theme({
+    "markdown.h1": "bold bright_cyan",
+    "markdown.h2": "bold bright_blue",
+    "markdown.h3": "bold cyan",
+    "markdown.h4": "bold cyan",
+    "markdown.code": "bold bright_yellow",
+    "markdown.code_block": "bright_white",
+    "markdown.block_quote": "italic bright_magenta",
+    "markdown.link": "bright_blue underline",
+    "markdown.link_url": "bright_magenta underline",
+    "markdown.item": "bright_cyan",
+    "markdown.table.border": "bright_blue",
+    "markdown.table.header": "bold bright_cyan",
+})
 
 
 def _field(value: Any, name: str, default: Any = None) -> Any:
@@ -66,8 +85,24 @@ def _text_from_interaction(interaction: Any) -> str:
     return "".join(parts)
 
 
-def _response_panel(text: str) -> Panel:
-    return Panel(Markdown(text), title="Gemini>", border_style="green", padding=(0, 1))
+def _response_panel(
+    text: str, state: Literal["STREAMING", "COMPLETE", "INTERRUPTED"]
+) -> Panel:
+    state_styles = {
+        "STREAMING": "bold bright_green",
+        "COMPLETE": "bold bright_cyan",
+        "INTERRUPTED": "bold bright_red",
+    }
+    title = Text.assemble(("* ", "bold bright_magenta"), ("Gemini>", "bold white"))
+    subtitle = Text(f"[{state}]", style=state_styles[state])
+    return Panel(
+        Markdown(text, code_theme="monokai"),
+        title=title,
+        subtitle=subtitle,
+        subtitle_align="right",
+        border_style="bright_cyan",
+        padding=(1, 2),
+    )
 
 
 def collect_stream_response(
@@ -81,8 +116,14 @@ def collect_stream_response(
     interaction: Any = None
     interaction_id: str | None = None
     streamed_text: list[str] = []
-    console = Console()
+    console = Console(theme=RESPONSE_THEME, highlight=False)
+    status: Status | None = console.status(
+        "[bold bright_cyan]Waiting for Gemini[/bold bright_cyan]",
+        spinner="dots",
+    )
+    status.start()
     live: Live | None = None
+    stream_completed = False
 
     def remember_call(call: Any, index: Any = None) -> str | None:
         nonlocal active_key
@@ -122,15 +163,19 @@ def collect_stream_response(
             if isinstance(text_delta, str) and text_delta:
                 streamed_text.append(text_delta)
                 if live is None:
+                    status.stop()
+                    status = None
                     live = Live(
-                        _response_panel("".join(streamed_text)),
+                        _response_panel("".join(streamed_text), "STREAMING"),
                         console=console,
                         refresh_per_second=10,
                         vertical_overflow="visible",
                     )
                     live.start()
                 else:
-                    live.update(_response_panel("".join(streamed_text)))
+                    live.update(
+                        _response_panel("".join(streamed_text), "STREAMING")
+                    )
 
             # Argument fragments may identify a call by ID or only by stream index.
             arguments_delta = _field(delta, "arguments_delta")
@@ -169,9 +214,14 @@ def collect_stream_response(
                 found_id = _field(interaction, "id")
                 if found_id is not None:
                     interaction_id = str(found_id)
+        stream_completed = True
     finally:
         if live is not None:
+            state = "COMPLETE" if stream_completed else "INTERRUPTED"
+            live.update(_response_panel("".join(streamed_text), state))
             live.stop()
+        if status is not None:
+            status.stop()
 
     # Completed events are authoritative and also cover models that send no deltas.
     if interaction is not None:
@@ -208,7 +258,7 @@ def collect_stream_response(
     if not text and interaction is not None:
         text = _text_from_interaction(interaction)
         if text:
-            console.print(_response_panel(text))
+            console.print(_response_panel(text, "COMPLETE"))
     elif live is None and text:
-        console.print(_response_panel(text))
+        console.print(_response_panel(text, "COMPLETE"))
     return interaction_id, text, normalized_calls

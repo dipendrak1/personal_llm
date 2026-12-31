@@ -16,11 +16,13 @@ Google Gemini using the Interactions API and lets Gemini call MCP tools for:
 - Read-only U.S. stock quotes from Alpha Vantage `GLOBAL_QUOTE`.
 - Indian market quotes, profile, holdings, positions, and current-day fills
   through Zerodha's hosted Kite MCP server. Historical executions can be
-  searched from a locally configured tradebook CSV.
+  searched from a locally configured tradebook CSV or folder of annual exports.
 
 The configured Gemini model is `gemini-3.5-flash-lite`, set by `MODEL` in
-`main.py`. It can be changed to another Gemini model that supports the
-Interactions API and function calling and is enabled for the user's API key.
+`main.py` for lower latency. It supports function calling and is described by
+Google as its fastest general-purpose model. It can be changed to another
+Gemini model that supports the Interactions API and function calling and is
+enabled for the user's API key.
 Changing to a non-Gemini provider requires adapting that provider's SDK,
 stream events, tool-call/result format, and conversation-state handling; MCP
 does not make the model layer provider-independent by itself.
@@ -66,8 +68,8 @@ normal path for models that return complete function-call arguments.
 - `src/kite_auth.py` — per-user OAuth directory selection and secure OS keyring
   validation/key creation.
 - `src/kite_tradebook.py` — filters and pages a user-configured Kite tradebook
-  CSV without accepting a file path from Gemini. Kite's `trade_type` and
-  `order_execution_time` export columns are recognized.
+  CSV or folder of CSVs without accepting file paths from Gemini. Kite's
+  `trade_type` and `order_execution_time` export columns are recognized.
 - `src/mcp_server.py` — local stdio `MCPServer` exposing exactly
   `get_current_weather`, `get_stock_quote`, and `get_kite_trade_history`.
 - `src/weather.py` — Open-Meteo geocoding/current conditions and weather-code
@@ -115,9 +117,11 @@ profile, holdings, positions, or market information.
 The `orders` tool is also restricted before it is declared to Gemini: only
 `mode="all_trades"` and its pagination fields are exposed. This endpoint covers
 today's fills, not historical trade dates. `src/kite_tradebook.py` serves
-historical queries from the user-configured `KITE_TRADEBOOK_CSV` export path;
-the model cannot provide or change that path. The file remains local, while
-matching execution rows are sent to Gemini when requested.
+historical queries from the user-configured `KITE_TRADEBOOK_CSV` path, which
+can be one CSV or a dedicated folder of yearly CSV exports. Folder searches
+include top-level `.csv` files, combine them by timestamp, then filter and
+paginate. The model cannot provide or change this path. Files remain local,
+while matching execution rows are sent to Gemini when requested.
 
 ### Change Gemini behavior
 
@@ -149,9 +153,10 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe .\main.py
 ```
 
-The terminal shows typed user input in cyan and Gemini output in a live,
-green-bordered Markdown panel. Connection/tool progress uses stderr; routine
-HTTP request logs are suppressed.
+The terminal shows typed user input in cyan and Gemini output in a colorful,
+live Markdown panel. A spinner shows while Gemini is preparing a response, and
+the panel indicates when a stream is active or complete. Connection/tool
+progress uses stderr; routine HTTP request logs are suppressed.
 Type `/exit` to leave the chat.
 
 ## Security and data behavior
@@ -167,10 +172,11 @@ Type `/exit` to leave the chat.
   full holdings, and positions are included in Gemini's conversation context.
   The app restricts that tool to those modes; trading and margins remain
   unavailable.
-- Trade history uses either the local configured CSV for historical dates or
-  Kite `orders` with `mode="all_trades"` for today's fills. No other orders
-  modes are exposed. Keep the tradebook CSV outside the repository; only
-  matching paginated results are sent to Gemini when requested.
+- Trade history uses either the local configured CSV or folder of CSVs for
+  historical dates, or Kite `orders` with `mode="all_trades"` for today's
+  fills. No other orders modes are exposed. Keep all tradebook exports outside
+  the repository; only matching paginated results are sent to Gemini when
+  requested.
 - `kite_auth.py` performs a disposable credential-store round-trip check and
   deletes the test entry. The actual encryption key remains in the OS
   credential store. Kite OAuth may require browser authorization again after
@@ -194,16 +200,18 @@ Alpha Vantage, Open-Meteo, or Kite requests during tests.
 ```
 
 The tests cover local MCP discovery and mocked calls, mocked weather/quote
-responses, read-only Kite-tool filtering, schema conversion, argument
-validation, routing/results/errors, and Gemini stream parsing/fallback.
+responses, Kite tradebook single-file and multi-file reads, read-only Kite-tool
+filtering, schema conversion, argument validation, routing/results/errors, and
+Gemini stream parsing/fallback.
 They do not test live OAuth or live provider behavior.
 
 ### Last known verification
 
-- Latest local check: Python compilation and all 19 mocked unit tests passed.
-  Tests verify streamed Markdown rendering; no live provider requests were made.
-  The tradebook tests cover Kite's `trade_type` and `order_execution_time`
-  export columns; the configured CSV also parsed successfully.
+- Latest local check: Python compilation and all 20 mocked unit tests passed.
+  Tests verify streamed Markdown rendering and combining/paging multiple
+  tradebook files; no live provider requests were made. The tradebook tests
+  cover Kite's `trade_type` and `order_execution_time` export columns; the
+  configured CSV also parsed successfully.
 - User-reported manual run on 2026-12-31: Gemini answered a simple prompt,
   called the U.S. quote tool, and called the weather tool successfully.
 - That manual run also connected to Kite and discovered its tools. An Indian

@@ -34,7 +34,7 @@ mcp = MCPServer(
     "Personal Market Chat Local Tools",
     instructions=(
         "Provides weather, read-only U.S. stock quotes, and read-only queries "
-        "against a user-configured Kite tradebook CSV."
+        "against user-configured Kite tradebook CSV exports."
     ),
 )
 
@@ -65,9 +65,9 @@ def get_kite_trade_history(
     offset: int = 0,
     limit: int = 100,
 ) -> dict[str, Any]:
-    """Search a configured Kite tradebook CSV by symbol/date with pagination.
+    """Search configured Kite tradebook CSV exports by symbol/date with pagination.
 
-    The file path is configured locally and is never supplied by the model.
+    A single file or a folder of CSVs is configured locally, never by the model.
     """
     try:
         return lookup_trade_history(symbol, from_date, to_date, offset, limit)
