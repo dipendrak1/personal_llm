@@ -12,6 +12,9 @@ from mcp.types import TextContent
 
 
 LOGGER = logging.getLogger("personal_market_chat.mcp")
+KITE_ALLOWED_TOOL_NAMES = {"market", "portfolio", "orders"}
+KITE_PORTFOLIO_ALLOWED_MODES = {"profile", "holdings", "positions"}
+KITE_ORDER_ALLOWED_MODES = {"all_trades"}
 
 
 @dataclass(frozen=True)
@@ -57,16 +60,111 @@ def tool_to_gemini_declaration(tool: Any) -> dict[str, Any]:
     }
 
 
+def _restrict_kite_portfolio_declaration(
+    declaration: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Expose profile, full holdings, and positions modes, never margins."""
+    parameters = declaration["parameters"]
+    properties = parameters.get("properties")
+    mode_schema = properties.get("mode") if isinstance(properties, Mapping) else None
+    if not isinstance(mode_schema, Mapping) or not isinstance(mode_schema.get("enum"), list):
+        raise ValueError("Kite portfolio tool must declare an enumerated mode.")
+
+    allowed_modes = [
+        mode for mode in mode_schema["enum"]
+        if mode in KITE_PORTFOLIO_ALLOWED_MODES
+    ]
+
+    restricted_parameters = dict(parameters)
+    restricted_properties = dict(properties)
+    restricted_mode_schema = dict(mode_schema)
+    restricted_mode_schema["enum"] = allowed_modes
+    restricted_mode_schema["description"] = (
+        "Use profile for account details, holdings for demat holdings, or "
+        "positions for open intraday/overnight exposure."
+    )
+    restricted_properties["mode"] = restricted_mode_schema
+
+    holdings_type = restricted_properties.get("type")
+    if "holdings" in allowed_modes:
+        if (
+            not isinstance(holdings_type, Mapping)
+            or not isinstance(holdings_type.get("enum"), list)
+            or "full" not in holdings_type["enum"]
+        ):
+            allowed_modes.remove("holdings")
+        else:
+            restricted_holdings_type = dict(holdings_type)
+            restricted_holdings_type["enum"] = ["full"]
+            restricted_properties["type"] = restricted_holdings_type
+
+    if not allowed_modes:
+        return None
+
+    restricted_parameters["properties"] = restricted_properties
+    restricted_parameters["additionalProperties"] = False
+    restricted_declaration = dict(declaration)
+    restricted_declaration["description"] = (
+        "Read Kite profile details, demat holdings, or open positions. For "
+        "mode=holdings, request type=full. Holdings and positions may be paged "
+        "using from and limit until pagination.has_more is false. Position rows "
+        "include day and net views; do not sum them together."
+    )
+    restricted_declaration["parameters"] = restricted_parameters
+    return restricted_declaration
+
+
+def _restrict_kite_orders_declaration(
+    declaration: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Expose today's trade fills while excluding every order-changing mode."""
+    parameters = declaration["parameters"]
+    properties = parameters.get("properties")
+    mode_schema = properties.get("mode") if isinstance(properties, Mapping) else None
+    if not isinstance(mode_schema, Mapping) or not isinstance(mode_schema.get("enum"), list):
+        raise ValueError("Kite orders tool must declare an enumerated mode.")
+
+    allowed_modes = [
+        mode for mode in mode_schema["enum"]
+        if mode in KITE_ORDER_ALLOWED_MODES
+    ]
+    if not allowed_modes:
+        return None
+
+    allowed_properties = {"_app_request_id", "mode", "from", "limit"}
+    restricted_properties = {
+        name: value for name, value in properties.items()
+        if name in allowed_properties
+    }
+    restricted_mode_schema = dict(mode_schema)
+    restricted_mode_schema["enum"] = allowed_modes
+    restricted_mode_schema["description"] = (
+        "Use all_trades to read all fills from today's orders."
+    )
+    restricted_properties["mode"] = restricted_mode_schema
+
+    restricted_parameters = dict(parameters)
+    restricted_parameters["properties"] = restricted_properties
+    restricted_parameters["additionalProperties"] = False
+    restricted_declaration = dict(declaration)
+    restricted_declaration["description"] = (
+        "Read-only fills across today's orders. Use mode=all_trades and paginate "
+        "with from and limit. This does not provide historical trades."
+    )
+    restricted_declaration["parameters"] = restricted_parameters
+    return restricted_declaration
+
+
 async def discover_tools(
     local_client: Any, kite_client: Any
 ) -> tuple[list[dict[str, Any]], dict[str, MCPToolBinding]]:
-    """Discover local tools, but let Gemini see only Kite's read-only market tool."""
+    """Discover local tools and narrowly restrict Kite's market/portfolio tools."""
     local_result = await local_client.list_tools()
     kite_result = await kite_client.list_tools()
 
     # Apply the Kite allowlist before building any Gemini declarations.
-    kite_tools = [tool for tool in kite_result.tools if tool.name == "market"]
-    if not kite_tools:
+    kite_tools = [tool for tool in kite_result.tools if tool.name in KITE_ALLOWED_TOOL_NAMES]
+    if not any(tool.name == "market" for tool in kite_tools):
         raise RuntimeError("Kite MCP did not advertise its required market tool.")
 
     declarations: list[dict[str, Any]] = []
@@ -77,6 +175,14 @@ async def discover_tools(
     ):
         for tool in tools:
             declaration = tool_to_gemini_declaration(tool)
+            if client is kite_client and declaration["name"] == "portfolio":
+                declaration = _restrict_kite_portfolio_declaration(declaration)
+                if declaration is None:
+                    continue
+            elif client is kite_client and declaration["name"] == "orders":
+                declaration = _restrict_kite_orders_declaration(declaration)
+                if declaration is None:
+                    continue
             name = declaration["name"]
             if name in bindings:
                 raise ValueError(f"Two MCP servers advertised the tool name {name!r}.")
@@ -184,6 +290,14 @@ async def route_tool_call(
             valid_arguments = validate_tool_arguments(
                 arguments, binding.input_schema
             )
+            if (
+                tool_name == "portfolio"
+                and valid_arguments.get("mode") == "holdings"
+                and valid_arguments.get("type") != "full"
+            ):
+                raise ValueError(
+                    "arguments.type must be 'full' when arguments.mode is 'holdings'."
+                )
         except ValueError as exc:
             result = {"error": str(exc)}
             is_error = True

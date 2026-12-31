@@ -1,0 +1,627 @@
+"""Focused tests for local MCP tools and Gemini/MCP routing."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
+
+from google.genai import interactions as genai_interactions
+from mcp import Client
+from mcp.types import TextContent
+
+import main
+import src.gemini_stream as gemini_stream
+import src.mcp_tools as mcp_tools
+import src.kite_tradebook as kite_tradebook
+import src.stocks as stocks
+import src.weather as weather
+
+
+class MockResponse:
+    def __init__(self, value: dict) -> None:
+        self.payload = json.dumps(value).encode("utf-8")
+
+    def __enter__(self) -> MockResponse:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self.payload
+
+
+class WeatherAndStockTests(unittest.TestCase):
+    def test_weather_normalizes_bangalore_and_formats_observations(self) -> None:
+        geocoding = {"results": [{"name": "Bengaluru", "admin1": "Karnataka", "country": "India",
+                                  "latitude": 12.97, "longitude": 77.59}]}
+        forecast = {
+            "current": {
+                "time": "2026-12-31T12:00",
+                "temperature_2m": 22.4,
+                "apparent_temperature": 23.0,
+                "relative_humidity_2m": 61,
+                "precipitation": 0.0,
+                "weather_code": 1,
+                "wind_speed_10m": 7.2,
+                "wind_direction_10m": 180,
+            },
+            "current_units": {"temperature_2m": "°C"},
+        }
+        with patch("src.weather.urlopen", side_effect=[MockResponse(geocoding), MockResponse(forecast)]) as open_url:
+            result = weather.get_current_weather("Banglore")
+
+        first_query = parse_qs(urlparse(open_url.call_args_list[0].args[0]).query)
+        self.assertEqual(first_query["name"], ["Bengaluru"])
+        self.assertIn("22.4 °C", result)
+        self.assertIn("Open-Meteo", result)
+        self.assertIn("2026-12-31T12:00", result)
+
+    def test_weather_reports_empty_and_unknown_locations(self) -> None:
+        with self.assertRaisesRegex(weather.WeatherLookupError, "cannot be empty"):
+            weather.get_current_weather("   ")
+        with patch("src.weather.urlopen", return_value=MockResponse({"results": []})):
+            with self.assertRaisesRegex(weather.WeatherLookupError, "could not find"):
+                weather.get_current_weather("Nowhere")
+        with patch("src.weather.urlopen", side_effect=TimeoutError):
+            with self.assertRaisesRegex(weather.WeatherLookupError, "timed out"):
+                weather.get_current_weather("Boston")
+
+    def test_us_quote_is_normalized_and_caveated(self) -> None:
+        payload = {
+            "Global Quote": {
+                "01. symbol": "AAPL",
+                "05. price": "250.00",
+                "07. latest trading day": "2026-12-30",
+            }
+        }
+        with patch.dict("os.environ", {"ALPHA_VANTAGE_API_KEY": "test-key"}):
+            with patch("src.stocks.urlopen", return_value=MockResponse(payload)) as open_url:
+                result = stocks.get_stock_quote(" aapl ")
+        query = parse_qs(urlparse(open_url.call_args.args[0]).query)
+        self.assertEqual(query["symbol"], ["AAPL"])
+        self.assertIn("2026-12-30", result)
+        self.assertIn("may be delayed", result)
+        self.assertIn("does not establish real-time pricing", result)
+
+    def test_us_quote_reports_missing_key_and_provider_rate_limit(self) -> None:
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaisesRegex(stocks.StockQuoteError, "ALPHA_VANTAGE_API_KEY"):
+                stocks.get_stock_quote("IBM")
+        with patch.dict("os.environ", {"ALPHA_VANTAGE_API_KEY": "test-key"}):
+            with patch("src.stocks.urlopen", return_value=MockResponse({"Note": "API call frequency exceeded"})):
+                with self.assertRaisesRegex(stocks.StockQuoteError, "rate limit"):
+                    stocks.get_stock_quote("IBM")
+            with patch("src.stocks.urlopen", side_effect=TimeoutError):
+                with self.assertRaisesRegex(stocks.StockQuoteError, "timed out"):
+                    stocks.get_stock_quote("IBM")
+
+
+class KiteTradebookTests(unittest.TestCase):
+    CSV_CONTENT = (
+        "Trade ID,Order ID,Exchange,Trading Symbol,Instrument Token,Product,"
+        "Transaction Type,Quantity,Price,Trade Timestamp\n"
+        "1,101,NSE,INFY,408065,CNC,BUY,2,100.5,2026-03-01T10:00:00+05:30\n"
+        "2,102,NSE,TCS,295321,CNC,BUY,1,200.0,2026-03-02T10:00:00+05:30\n"
+        "3,103,NSE,INFY,408065,CNC,SELL,1,150.0,2026-03-03T10:00:00+05:30\n"
+    )
+    KITE_EXPORT_CONTENT = (
+        "symbol,isin,trade_date,exchange,segment,series,trade_type,auction,"
+        "quantity,price,trade_id,order_id,order_execution_time\n"
+        "FRACTAL,INE0L1Y01014,2026-03-01,NSE,EQ,EQ,BUY,False,3,200.5,"
+        "trade-1,order-1,2026-03-01T10:00:00\n"
+    )
+
+    def test_tradebook_filters_by_symbol_and_paginates_in_time_order(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "tradebook.csv"
+            path.write_text(self.CSV_CONTENT, encoding="utf-8")
+            with patch.dict("os.environ", {"KITE_TRADEBOOK_CSV": str(path)}):
+                first_page = kite_tradebook.get_kite_trade_history(
+                    symbol="nse:infy",
+                    from_date="2026-03-01",
+                    to_date="2026-03-31",
+                    limit=1,
+                )
+                second_page = kite_tradebook.get_kite_trade_history(
+                    symbol="INFY",
+                    from_date="2026-03-01",
+                    to_date="2026-03-31",
+                    offset=1,
+                    limit=1,
+                )
+
+        self.assertEqual(first_page["trades"][0]["transaction_type"], "BUY")
+        self.assertEqual(first_page["trades"][0]["quantity"], 2)
+        self.assertTrue(first_page["pagination"]["has_more"])
+        self.assertEqual(second_page["trades"][0]["transaction_type"], "SELL")
+        self.assertFalse(second_page["pagination"]["has_more"])
+        self.assertEqual(second_page["pagination"]["total"], 2)
+
+    def test_reads_kite_console_export_column_names(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "kite-export.csv"
+            path.write_text(self.KITE_EXPORT_CONTENT, encoding="utf-8")
+            with patch.dict("os.environ", {"KITE_TRADEBOOK_CSV": str(path)}):
+                result = kite_tradebook.get_kite_trade_history(symbol="FRACTAL")
+
+        self.assertEqual(result["trades"][0]["transaction_type"], "BUY")
+        self.assertEqual(result["trades"][0]["timestamp"], "2026-03-01T10:00:00")
+
+    def test_tradebook_requires_configured_file_and_valid_columns(self) -> None:
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaisesRegex(kite_tradebook.TradebookError, "KITE_TRADEBOOK_CSV"):
+                kite_tradebook.get_kite_trade_history()
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "invalid.csv"
+            path.write_text("symbol,price\nINFY,100\n", encoding="utf-8")
+            with patch.dict("os.environ", {"KITE_TRADEBOOK_CSV": str(path)}):
+                with self.assertRaisesRegex(kite_tradebook.TradebookError, "missing required columns"):
+                    kite_tradebook.get_kite_trade_history()
+
+
+class MCPIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        # Importing the server normally loads the user's local .env. Tests must not read it.
+        with patch("dotenv.load_dotenv", return_value=False):
+            cls.server = importlib.import_module("src.mcp_server")
+
+    def test_tradebook_tool_is_registered_and_reads_configured_export(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "tradebook.csv"
+            path.write_text(KiteTradebookTests.CSV_CONTENT, encoding="utf-8")
+
+            async def exercise() -> tuple[list[str], object]:
+                async with Client(self.server.mcp, raise_exceptions=True) as client:
+                    tools = await client.list_tools()
+                    result = await client.call_tool(
+                        "get_kite_trade_history",
+                        {"symbol": "INFY", "from_date": "2026-03-01"},
+                    )
+                    return [tool.name for tool in tools.tools], result
+
+            with patch.dict("os.environ", {"KITE_TRADEBOOK_CSV": str(path)}):
+                names, result = asyncio.run(exercise())
+
+        self.assertIn("get_kite_trade_history", names)
+        self.assertFalse(result.is_error)
+        payload = json.loads(result.content[0].text)
+        self.assertEqual(payload["trades"][0]["transaction_type"], "BUY")
+
+    def test_local_server_discovery_and_mocked_tool_calls(self) -> None:
+        geocoding = {"results": [{"name": "Boston", "country": "United States",
+                                  "latitude": 42.36, "longitude": -71.06}]}
+        forecast = {"current": {"time": "2026-12-31T10:00", "temperature_2m": 3,
+                                "apparent_temperature": 1, "relative_humidity_2m": 50,
+                                "precipitation": 0, "weather_code": 0,
+                                "wind_speed_10m": 4, "wind_direction_10m": 90}}
+        quote = {"Global Quote": {"01. symbol": "IBM", "05. price": "300.00",
+                                  "07. latest trading day": "2026-12-30"}}
+        with patch("src.weather.urlopen", side_effect=[MockResponse(geocoding), MockResponse(forecast)]):
+            with patch.dict("os.environ", {"ALPHA_VANTAGE_API_KEY": "test-key"}):
+                with patch("src.stocks.urlopen", return_value=MockResponse(quote)):
+                    async def exercise() -> tuple[list[str], object, object]:
+                        async with Client(self.server.mcp, raise_exceptions=True) as client:
+                            tools = await client.list_tools()
+                            weather_result = await client.call_tool(
+                                "get_current_weather", {"location": "Boston"}
+                            )
+                            quote_result = await client.call_tool(
+                                "get_stock_quote", {"symbol": "IBM"}
+                            )
+                            return [tool.name for tool in tools.tools], weather_result, quote_result
+
+                    names, weather_result, quote_result = asyncio.run(exercise())
+
+        self.assertCountEqual(
+            names,
+            ["get_current_weather", "get_stock_quote", "get_kite_trade_history"],
+        )
+        self.assertFalse(weather_result.is_error)
+        self.assertIn("Open-Meteo", weather_result.content[0].text)
+        self.assertFalse(quote_result.is_error)
+        self.assertIn("may be delayed", quote_result.content[0].text)
+
+
+class RoutingTests(unittest.TestCase):
+    def test_gemini_stream_request_omits_unsupported_option_and_keeps_context(self) -> None:
+        first_request = main.gemini_request_options("hi", [], None)
+        self.assertTrue(first_request["stream"])
+        self.assertNotIn("extra_body", first_request)
+        self.assertNotIn("stream_function_call_arguments", first_request)
+        self.assertNotIn("previous_interaction_id", first_request)
+
+        follow_up = main.gemini_request_options(
+            [{"type": "function_result"}], [], "interaction-123"
+        )
+        self.assertEqual(follow_up["previous_interaction_id"], "interaction-123")
+
+    def test_nested_api_error_message_is_reported_instead_of_taskgroup_summary(self) -> None:
+        api_error = RuntimeError("Invalid JSON payload received. Unknown name.")
+        api_error.status_code = 400
+        error = ExceptionGroup("unhandled errors in a TaskGroup", [api_error])
+        rendered = main.describe_exception(error)
+        self.assertIn("HTTP 400", rendered)
+        self.assertIn("Invalid JSON payload", rendered)
+        self.assertNotIn("unhandled errors in a TaskGroup", rendered)
+
+    def test_kite_portfolio_tool_exposes_profile_holdings_and_positions_only(self) -> None:
+        class FakeClient:
+            def __init__(self, tools: list[object]) -> None:
+                self.tools = tools
+                self.calls: list[tuple[str, dict]] = []
+
+            async def list_tools(self) -> object:
+                return SimpleNamespace(tools=self.tools)
+
+            async def call_tool(self, name: str, arguments: dict) -> object:
+                self.calls.append((name, arguments))
+                return SimpleNamespace(
+                    structured_content={"mode": arguments["mode"]},
+                    content=[],
+                    is_error=False,
+                )
+
+        local_client = FakeClient(
+            [SimpleNamespace(name="get_stock_quote", description="U.S. quote",
+                             input_schema={"type": "object", "properties": {
+                                 "symbol": {"type": "string"}}, "required": ["symbol"]})]
+        )
+        kite_client = FakeClient(
+            [
+                SimpleNamespace(name="market", description="Read market quotes",
+                                input_schema={"type": "object", "properties": {
+                                    "mode": {"type": "string"},
+                                    "instruments": {"type": "array", "items": {"type": "string"}},
+                                }, "required": ["mode", "instruments"]}),
+                SimpleNamespace(name="profile", description="Read Kite profile information",
+                                input_schema={"type": "object", "properties": {}}),
+                SimpleNamespace(name="holdings", description="Read Kite holdings",
+                                input_schema={"type": "object", "properties": {}}),
+                SimpleNamespace(name="place_order", description="Not allowed",
+                                input_schema={"type": "object", "properties": {}}),
+                SimpleNamespace(name="create_gtt", description="Not allowed",
+                                input_schema={"type": "object", "properties": {}}),
+                SimpleNamespace(name="get_portfolio", description="Not allowed",
+                                input_schema={"type": "object", "properties": {}}),
+                SimpleNamespace(name="positions", description="Not allowed",
+                                input_schema={"type": "object", "properties": {}}),
+                SimpleNamespace(name="portfolio", description="Profile, margins, holdings, positions",
+                                input_schema={
+                                    "type": "object",
+                                    "properties": {
+                                        "mode": {"type": "string", "enum": [
+                                            "profile", "margins", "holdings", "positions"
+                                        ]},
+                                        "type": {"type": "string", "enum": [
+                                            "full", "summary", "compact"
+                                        ]},
+                                        "from": {"type": "integer"},
+                                        "limit": {"type": "integer"},
+                                    },
+                                    "required": ["mode"],
+                                }),
+            ]
+        )
+        declarations, bindings = asyncio.run(
+            mcp_tools.discover_tools(local_client, kite_client)
+        )
+        self.assertEqual({tool["name"] for tool in declarations},
+                         {"get_stock_quote", "market", "portfolio"})
+        self.assertEqual(bindings["market"].client, kite_client)
+        portfolio = bindings["portfolio"]
+        self.assertEqual(
+            portfolio.input_schema["properties"]["mode"]["enum"],
+            ["profile", "holdings", "positions"],
+        )
+        self.assertEqual(
+            portfolio.input_schema["properties"]["type"]["enum"],
+            ["full"],
+        )
+
+        async def route_modes() -> tuple[list[dict], list[dict]]:
+            allowed = [
+                await mcp_tools.route_tool_call(
+                    "portfolio",
+                    {
+                        "mode": mode,
+                        **({"type": "full"} if mode == "holdings" else {}),
+                    },
+                    f"call-{mode}",
+                    {"portfolio": portfolio},
+                )
+                for mode in ("profile", "holdings", "positions")
+            ]
+            rejected = []
+            for arguments in (
+                {"mode": "margins"},
+                {"mode": "holdings"},
+                {"mode": "holdings", "type": "summary"},
+            ):
+                rejected.append(
+                    await mcp_tools.route_tool_call(
+                        "portfolio",
+                        arguments,
+                        f"call-{len(rejected)}",
+                        {"portfolio": portfolio},
+                    )
+                )
+            return allowed, rejected
+
+        allowed, rejected = asyncio.run(route_modes())
+        self.assertTrue(all(not result["is_error"] for result in allowed))
+        self.assertEqual(
+            [call[1]["mode"] for call in kite_client.calls],
+            ["profile", "holdings", "positions"],
+        )
+        self.assertTrue(all(result["is_error"] for result in rejected))
+        self.assertTrue(
+            "allowed values" in rejected[0]["result"]["error"]
+        )
+        self.assertIn("must be 'full'", rejected[1]["result"]["error"])
+        self.assertIn(
+            "allowed values",
+            rejected[2]["result"]["error"],
+        )
+
+    def test_kite_portfolio_hides_holdings_if_full_type_is_unsupported(self) -> None:
+        declaration = {
+            "type": "function",
+            "name": "portfolio",
+            "description": "Kite portfolio",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["profile", "holdings", "positions"],
+                    },
+                    "type": {"type": "string", "enum": ["summary", "compact"]},
+                },
+            },
+        }
+
+        restricted = mcp_tools._restrict_kite_portfolio_declaration(declaration)
+
+        self.assertIsNotNone(restricted)
+        assert restricted is not None
+        self.assertEqual(
+            restricted["parameters"]["properties"]["mode"]["enum"],
+            ["profile", "positions"],
+        )
+
+    def test_kite_orders_tool_exposes_only_today_all_trades_mode(self) -> None:
+        class FakeClient:
+            def __init__(self, tools: list[object]) -> None:
+                self.tools = tools
+                self.calls: list[tuple[str, dict]] = []
+
+            async def list_tools(self) -> object:
+                return SimpleNamespace(tools=self.tools)
+
+            async def call_tool(self, name: str, arguments: dict) -> object:
+                self.calls.append((name, arguments))
+                return SimpleNamespace(
+                    structured_content={"mode": arguments["mode"]},
+                    content=[],
+                    is_error=False,
+                )
+
+        local_client = FakeClient([])
+        kite_client = FakeClient(
+            [
+                SimpleNamespace(
+                    name="market",
+                    description="Market data",
+                    input_schema={
+                        "type": "object",
+                        "properties": {"mode": {"type": "string"}},
+                        "required": ["mode"],
+                    },
+                ),
+                SimpleNamespace(
+                    name="orders",
+                    description="List, read, and change orders",
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "_app_request_id": {"type": "string"},
+                            "mode": {
+                                "type": "string",
+                                "enum": [
+                                    "list", "history", "trades", "all_trades",
+                                    "place", "modify", "cancel",
+                                ],
+                            },
+                            "from": {"type": "integer"},
+                            "limit": {"type": "integer"},
+                            "exchange": {"type": "string"},
+                            "transaction_type": {"type": "string"},
+                            "quantity": {"type": "integer"},
+                        },
+                        "required": ["mode"],
+                    },
+                ),
+            ]
+        )
+        _, bindings = asyncio.run(
+            mcp_tools.discover_tools(local_client, kite_client)
+        )
+        orders = bindings["orders"]
+        self.assertEqual(
+            orders.input_schema["properties"]["mode"]["enum"],
+            ["all_trades"],
+        )
+        self.assertEqual(
+            set(orders.input_schema["properties"]),
+            {"_app_request_id", "mode", "from", "limit"},
+        )
+        self.assertFalse(orders.input_schema["additionalProperties"])
+
+        async def route_orders() -> tuple[dict, dict, dict]:
+            allowed = await mcp_tools.route_tool_call(
+                "orders",
+                {"mode": "all_trades", "from": 0, "limit": 500},
+                "call-all-trades",
+                {"orders": orders},
+            )
+            blocked_mode = await mcp_tools.route_tool_call(
+                "orders",
+                {"mode": "place"},
+                "call-place",
+                {"orders": orders},
+            )
+            blocked_argument = await mcp_tools.route_tool_call(
+                "orders",
+                {"mode": "all_trades", "transaction_type": "BUY"},
+                "call-extra-argument",
+                {"orders": orders},
+            )
+            return allowed, blocked_mode, blocked_argument
+
+        allowed, blocked_mode, blocked_argument = asyncio.run(route_orders())
+        self.assertFalse(allowed["is_error"])
+        self.assertTrue(blocked_mode["is_error"])
+        self.assertTrue(blocked_argument["is_error"])
+        self.assertEqual([call[1]["mode"] for call in kite_client.calls], ["all_trades"])
+
+    def test_routing_validates_arguments_and_preserves_call_ids_and_errors(self) -> None:
+        class FakeClient:
+            async def call_tool(self, name: str, arguments: dict) -> object:
+                self.last_call = (name, arguments)
+                return SimpleNamespace(
+                    structured_content={"price": "123.45", "timestamp": "2026-12-30"},
+                    content=[],
+                    is_error=False,
+                )
+
+        client = FakeClient()
+        binding = mcp_tools.MCPToolBinding(
+            client=client,
+            mcp_name="market",
+            description="Market quotes",
+            input_schema={
+                "type": "object",
+                "properties": {"mode": {"type": "string"}, "instruments": {
+                    "type": "array", "items": {"type": "string"}}},
+                "required": ["mode", "instruments"],
+            },
+        )
+        bindings = {"market": binding}
+
+        async def route() -> tuple[dict, dict]:
+            success = await mcp_tools.route_tool_call(
+                "market", {"mode": "quote", "instruments": ["NSE:INFY"]}, "call-123", bindings
+            )
+            invalid = await mcp_tools.route_tool_call(
+                "market", {"mode": "quote"}, "call-456", bindings
+            )
+            return success, invalid
+
+        success, invalid = asyncio.run(route())
+        self.assertEqual(success["call_id"], "call-123")
+        self.assertEqual(success["result"]["price"], "123.45")
+        self.assertFalse(success["is_error"])
+        self.assertEqual(invalid["call_id"], "call-456")
+        self.assertTrue(invalid["is_error"])
+        self.assertIn("Missing required argument", invalid["result"]["error"])
+
+    def test_routing_parses_json_text_and_preserves_mcp_error_status(self) -> None:
+        class FakeClient:
+            async def call_tool(self, _name: str, _arguments: dict) -> object:
+                return SimpleNamespace(
+                    structured_content=None,
+                    content=[TextContent(type="text", text='{"price":"123.45"}')],
+                    is_error=True,
+                )
+
+        binding = mcp_tools.MCPToolBinding(
+            client=FakeClient(),
+            mcp_name="market",
+            description="Market quotes",
+            input_schema={"type": "object", "properties": {}, "required": []},
+        )
+        result = asyncio.run(
+            mcp_tools.route_tool_call("market", {}, "call-text", {"market": binding})
+        )
+        self.assertEqual(result["result"], {"price": "123.45"})
+        self.assertEqual(result["call_id"], "call-text")
+        self.assertTrue(result["is_error"])
+
+    def test_stream_argument_delta_and_completed_event_fallback(self) -> None:
+        delta_events = [
+            genai_interactions.StepStart.model_validate({
+                "event_type": "step.start",
+                "index": 0,
+                "step": {"type": "function_call", "id": "call-1",
+                         "name": "get_stock_quote", "arguments": {}},
+            }),
+            genai_interactions.StepDelta.model_validate({
+                "event_type": "step.delta", "index": 0,
+                "delta": {"type": "arguments_delta", "arguments": '{"symbol":"'},
+            }),
+            genai_interactions.StepDelta.model_validate({
+                "event_type": "step.delta", "index": 0,
+                "delta": {"type": "arguments_delta", "arguments": 'IBM"}'},
+            }),
+            genai_interactions.InteractionCompletedEvent.model_validate({
+                "event_type": "interaction.completed",
+                "interaction": {"id": "interaction-1", "status": "completed", "steps": []},
+            }),
+        ]
+        with redirect_stdout(io.StringIO()):
+            interaction_id, _, calls = gemini_stream.collect_stream_response(delta_events)
+        self.assertEqual(interaction_id, "interaction-1")
+        self.assertEqual(calls[0]["arguments"], {"symbol": "IBM"})
+
+        completed_events = [genai_interactions.InteractionCompletedEvent.model_validate({
+            "event_type": "interaction.completed",
+            "interaction": {
+                "id": "interaction-2",
+                "status": "completed",
+                "steps": [{
+                    "type": "function_call", "id": "call-2",
+                    "name": "market", "arguments": {"mode": "quote", "instruments": ["NSE:INFY"]},
+                }],
+            },
+        })]
+        with redirect_stdout(io.StringIO()):
+            interaction_id, _, calls = gemini_stream.collect_stream_response(
+                completed_events
+            )
+        self.assertEqual(interaction_id, "interaction-2")
+        self.assertEqual(calls[0]["call_id"], "call-2")
+        self.assertEqual(calls[0]["arguments"]["instruments"], ["NSE:INFY"])
+
+    def test_streamed_gemini_text_has_a_clear_speaker_label(self) -> None:
+        text_events = [
+            genai_interactions.StepDelta.model_validate({
+                "event_type": "step.delta",
+                "index": 0,
+                "delta": {"type": "text", "text": "Hello"},
+            }),
+            genai_interactions.InteractionCompletedEvent.model_validate({
+                "event_type": "interaction.completed",
+                "interaction": {"id": "interaction-text", "status": "completed", "steps": []},
+            }),
+        ]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            gemini_stream.collect_stream_response(text_events)
+        self.assertIn("Gemini>", output.getvalue())
+        self.assertIn("Hello", output.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

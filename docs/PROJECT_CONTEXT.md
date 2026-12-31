@@ -5,7 +5,7 @@ Last updated: 2026-12-31
 This file is the durable handoff for future work in this workspace. A new chat
 does not inherit this chat's full history, so read this file before changing
 the application. Workspace-specific coding guidance is in
-[`.github/copilot-instructions.md`](./.github/copilot-instructions.md).
+[`.github/copilot-instructions.md`](../.github/copilot-instructions.md).
 
 ## What the app does
 
@@ -14,7 +14,9 @@ Google Gemini using the Interactions API and lets Gemini call MCP tools for:
 
 - Current weather from Open-Meteo (no API key).
 - Read-only U.S. stock quotes from Alpha Vantage `GLOBAL_QUOTE`.
-- Indian market quotes through Zerodha's hosted Kite MCP server.
+- Indian market quotes, profile, holdings, positions, and current-day fills
+  through Zerodha's hosted Kite MCP server. Historical executions can be
+  searched from a locally configured tradebook CSV.
 
 The configured Gemini model is `gemini-3.5-flash-lite`, set by `MODEL` in
 `main.py`. It can be changed to another Gemini model that supports the
@@ -27,14 +29,17 @@ does not make the model layer provider-independent by itself.
 
 1. `main.py` starts the local stdio MCP server and connects to Kite with
    browser OAuth.
-2. `mcp_tools.py` discovers local tools and Kite tools, then exposes only
-   Kite's `market` tool to Gemini.
+2. `src/mcp_tools.py` discovers local tools and Kite tools, then exposes only
+   Kite's read-only `market`, restricted `portfolio`, and restricted `orders`
+   tools to Gemini.
+   The `portfolio` schema permits only `profile`, full `holdings`, and
+   `positions` modes; margins is rejected before routing.
 3. Gemini receives the user message, tool declarations, and (after the first
    turn) `previous_interaction_id`.
-4. `gemini_stream.py` prints streamed text and assembles streamed function
+4. `src/gemini_stream.py` prints streamed text and assembles streamed function
    argument fragments. It also reads function calls from the completed event
    as a fallback.
-5. `mcp_tools.py` validates each call against its MCP input schema, sends it
+5. `src/mcp_tools.py` validates each call against its MCP input schema, sends it
    to the owning MCP client, and packages the result with the original call ID
    and error status.
 6. `main.py` sends the function result back to Gemini, then streams the final
@@ -54,19 +59,22 @@ normal path for models that return complete function-call arguments.
 
 - `main.py` — application entry point, Gemini configuration, terminal UI,
   MCP client lifecycles, and orchestration of the chat/tool loop.
-- `mcp_tools.py` — MCP tool discovery, Gemini function declaration conversion,
+- `src/mcp_tools.py` — MCP tool discovery, Gemini function declaration conversion,
   Kite allowlist, argument validation, MCP routing, and result normalization.
-- `gemini_stream.py` — extraction of streamed Gemini text, function argument
+- `src/gemini_stream.py` — extraction of streamed Gemini text, function argument
   deltas, call IDs, and completed-event fallback.
-- `kite_auth.py` — per-user OAuth directory selection and secure OS keyring
+- `src/kite_auth.py` — per-user OAuth directory selection and secure OS keyring
   validation/key creation.
-- `mcp_server.py` — local stdio `MCPServer` exposing exactly
-  `get_current_weather` and `get_stock_quote`.
-- `weather.py` — Open-Meteo geocoding/current conditions and weather-code
+- `src/kite_tradebook.py` — filters and pages a user-configured Kite tradebook
+  CSV without accepting a file path from Gemini. Kite's `trade_type` and
+  `order_execution_time` export columns are recognized.
+- `src/mcp_server.py` — local stdio `MCPServer` exposing exactly
+  `get_current_weather`, `get_stock_quote`, and `get_kite_trade_history`.
+- `src/weather.py` — Open-Meteo geocoding/current conditions and weather-code
   descriptions. `Bangalore` and `Banglore` normalize to Bengaluru.
-- `stocks.py` — Alpha Vantage U.S. ticker validation, quote lookup, and
+- `src/stocks.py` — Alpha Vantage U.S. ticker validation, quote lookup, and
   provider/rate-limit/network error handling.
-- `test_app.py` — standard-library `unittest` cases; external APIs are mocked.
+- `tests/test_app.py` — standard-library `unittest` cases; external APIs are mocked.
 - `requirements.txt` — runtime dependency constraints.
 - `.env.example` — variable names with empty values only.
 
@@ -79,7 +87,7 @@ normal path for models that return complete function-call arguments.
 2. Register a typed, documented function with `@mcp.tool()` in
    `mcp_server.py`; wrap expected provider errors as MCP `ToolError`s.
 3. Add a mocked provider-response test and an in-memory MCP discovery/call test
-   in `test_app.py`.
+   in `tests/test_app.py`.
 4. Update this context if module responsibilities, configuration, or safety
    behavior changes.
 
@@ -89,12 +97,27 @@ function schema or tool description.
 ### Change Kite tools
 
 Kite's hosted server may advertise account and account-changing tools.
-`mcp_tools.discover_tools` is the security boundary: it must expose only the
-remote tool whose exact name is `market`. Do not pass through order, GTT,
-portfolio, holdings, or other Kite tools to Gemini. For Indian quotes, guide
-Gemini to use `market` with `mode="quote"` and exchange-qualified instruments
-such as `NSE:INFY`. Use only the returned price and timestamp; do not infer or
-invent market values.
+`src/mcp_tools.discover_tools` is the security boundary: it exposes only Kite
+tools named `market`, `portfolio`, and `orders`. The `portfolio` schema and routing
+validation allow only `mode="profile"`, `mode="holdings"`, and `mode="positions"`;
+holdings are restricted to `type="full"` and the mode is hidden if Kite's
+schema cannot guarantee full holdings. Holdings and positions can be paged
+with `from`/`limit`. Margins is rejected, as are order, GTT, and other tools.
+Use profile, holdings, and positions only for explicit portfolio-analysis or
+profile requests. These results are personal data sent to Gemini for the
+requested analysis. Position data includes day and net views; do not sum them
+together. Use net as current exposure and distinguish day activity when needed.
+Do not surface unrelated identity details or recommend trades. For Indian
+quotes, guide Gemini to use `market` with `mode="quote"` and exchange-qualified
+instruments such as `NSE:INFY`. Use only returned values; do not infer or invent
+profile, holdings, positions, or market information.
+
+The `orders` tool is also restricted before it is declared to Gemini: only
+`mode="all_trades"` and its pagination fields are exposed. This endpoint covers
+today's fills, not historical trade dates. `src/kite_tradebook.py` serves
+historical queries from the user-configured `KITE_TRADEBOOK_CSV` export path;
+the model cannot provide or change that path. The file remains local, while
+matching execution rows are sent to Gemini when requested.
 
 ### Change Gemini behavior
 
@@ -115,9 +138,9 @@ Requirements are Python 3.11 or newer. The dependency ranges are declared in
 - `colorama>=0.4.6,<1.0.0`
 
 Create a local `.env` yourself with `GEMINI_API_KEY` and
-`ALPHA_VANTAGE_API_KEY`. The app loads it without replacing already-set
-environment variables. `.env` is ignored by Git; `.env.example` is safe to
-edit and must contain only empty placeholders.
+`ALPHA_VANTAGE_API_KEY`, and optionally `KITE_TRADEBOOK_CSV`. The app loads it
+without replacing already-set environment variables. `.env` is ignored by
+Git; `.env.example` is safe to edit and must contain only empty placeholders.
 
 ```powershell
 py -3.11 -m venv .venv
@@ -138,6 +161,14 @@ Type `/exit` to leave the chat.
   with a random key in the OS credential store. Windows requires Windows
   Credential Manager. If a usable secure OS credential backend is unavailable,
   startup fails; there is no unencrypted fallback.
+- When requested for portfolio analysis, Kite `portfolio` results for profile,
+  full holdings, and positions are included in Gemini's conversation context.
+  The app restricts that tool to those modes; trading and margins remain
+  unavailable.
+- Trade history uses either the local configured CSV for historical dates or
+  Kite `orders` with `mode="all_trades"` for today's fills. No other orders
+  modes are exposed. Keep the tradebook CSV outside the repository; only
+  matching paginated results are sent to Gemini when requested.
 - `kite_auth.py` performs a disposable credential-store round-trip check and
   deletes the test entry. The actual encryption key remains in the OS
   credential store. Kite OAuth may require browser authorization again after
@@ -156,7 +187,7 @@ Automated tests must use mocked provider responses. Do not make live Gemini,
 Alpha Vantage, Open-Meteo, or Kite requests during tests.
 
 ```powershell
-.\.venv\Scripts\python.exe -m py_compile main.py mcp_server.py weather.py stocks.py mcp_tools.py gemini_stream.py kite_auth.py
+.\.venv\Scripts\python.exe -m py_compile main.py src\mcp_server.py src\weather.py src\stocks.py src\mcp_tools.py src\gemini_stream.py src\kite_auth.py src\kite_tradebook.py
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
@@ -167,8 +198,10 @@ They do not test live OAuth or live provider behavior.
 
 ### Last known verification
 
-- Automated mocked suite: 12 tests passed after the module split and terminal
-  formatting work; Python compilation and Pylance checks passed.
+- Latest local check: Python compilation and all 17 mocked unit tests passed.
+  The tradebook tests cover Kite's `trade_type` and `order_execution_time`
+  export columns; the configured CSV also parsed successfully. No live
+  provider requests were made.
 - User-reported manual run on 2026-12-31: Gemini answered a simple prompt,
   called the U.S. quote tool, and called the weather tool successfully.
 - That manual run also connected to Kite and discovered its tools. An Indian

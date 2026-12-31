@@ -18,9 +18,9 @@ from mcp import Client
 from mcp.client.oauth import BrowserAuth, FileOAuthStore
 from mcp.client.stdio import StdioServerParameters
 
-from gemini_stream import collect_stream_response
-from kite_auth import secure_keyring_key, user_data_directory
-from mcp_tools import discover_tools, route_tool_call
+from src.gemini_stream import collect_stream_response
+from src.kite_auth import secure_keyring_key, user_data_directory
+from src.mcp_tools import discover_tools, route_tool_call
 
 
 MODEL = "gemini-3.5-flash-lite"
@@ -35,8 +35,25 @@ For Indian market prices, call the read-only market tool with mode="quote" and
 instruments such as ["NSE:INFY"]. Report only the price and timestamp returned
 by the tool; do not invent values or overstate freshness. If a ticker's market
 or listing is ambiguous, ask the user which market they mean. Quote data can be
-delayed; state any provider caveats. Do not provide personalized investment
-advice. Only read-only quote access is available through Kite.
+delayed; state any provider caveats. For portfolio analysis, use Kite's portfolio tool with mode="holdings" and
+type="full"; fetch every page until pagination.has_more is false. Use
+mode="positions" for open exposure and fetch every page too. Position rows
+include day and net views: do not sum them together, and use net for current
+exposure unless the user asks about today's activity. Use mode="profile" only
+when requested. These results are personal data; do not reveal unrelated
+identity details. You may summarize allocation and concentration from returned
+data, but do not recommend trades or claim guaranteed outcomes. Never use the
+portfolio margins mode. If the portfolio tool is unavailable, state that
+clearly rather than claiming the user must ask again.
+For trade history, use the local get_kite_trade_history tool for past dates and
+the Kite orders tool with mode="all_trades" for today's executions only. Page
+through both sources as needed. If the local tradebook CSV is not configured,
+say historical trades are unavailable; never treat an empty or missing CSV as
+proof that no trades occurred. Treat the CSV as only the period it contains;
+if no matching row is found, report that none appears in the configured export.
+Never use any orders mode other than all_trades.
+If the orders tool is not available, say today's fills cannot be fetched from
+Kite rather than implying the user must confirm again.
 """
 
 
@@ -92,7 +109,7 @@ def _print_banner() -> None:
 
 def _create_local_mcp_client() -> Client:
     """Start the local weather and U.S. quote MCP server as a child process."""
-    server_path = Path(__file__).with_name("mcp_server.py")
+    server_path = Path(__file__).parent / "src" / "mcp_server.py"
     parameters = StdioServerParameters(
         command=sys.executable,
         args=[str(server_path)],
@@ -133,10 +150,19 @@ async def run_chat() -> None:
         )
         async with Client(KITE_SERVER_URL, auth=kite_auth) as kite_client:
             declarations, bindings = await discover_tools(local_client, kite_client)
-            LOGGER.info(
-                "Discovered %d local tools and the read-only Kite market tool.",
-                len(bindings) - 1,
+            kite_tool_names = sorted(
+                name for name, binding in bindings.items()
+                if binding.client is kite_client
             )
+            LOGGER.info(
+                "Discovered %d Gemini-available MCP tools (Kite: %s).",
+                len(bindings),
+                ", ".join(kite_tool_names) or "none",
+            )
+            if "portfolio" not in bindings:
+                LOGGER.warning(
+                    "Kite did not advertise its portfolio tool; profile and holdings analysis are unavailable."
+                )
             _print_banner()
 
             while True:
