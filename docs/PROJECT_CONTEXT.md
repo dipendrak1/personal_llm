@@ -14,6 +14,8 @@ Google Gemini using the Interactions API and lets Gemini call MCP tools for:
 
 - Current weather from Open-Meteo (no API key).
 - Read-only U.S. stock quotes from Alpha Vantage `GLOBAL_QUOTE`.
+- Public web search through Tavily for current news and indexed online
+  discussion. Results are source excerpts, not a representative social feed.
 - Indian market quotes, profile, holdings, positions, and current-day fills
   through Zerodha's hosted Kite MCP server. Historical executions can be
   searched from a locally configured tradebook CSV or folder of annual exports.
@@ -33,7 +35,8 @@ does not make the model layer provider-independent by itself.
    browser OAuth.
 2. `src/mcp_tools.py` discovers local tools and Kite tools, then exposes only
    Kite's read-only `market`, restricted `portfolio`, and restricted `orders`
-   tools to Gemini.
+   tools to Gemini. Local tools include weather, U.S. quotes, tradebook
+   history, and Tavily web search.
    The `portfolio` schema permits only `profile`, full `holdings`, and
    `positions` modes; margins is rejected before routing.
 3. Gemini receives the user message, tool declarations, and (after the first
@@ -71,11 +74,13 @@ normal path for models that return complete function-call arguments.
   CSV or folder of CSVs without accepting file paths from Gemini. Kite's
   `trade_type` and `order_execution_time` export columns are recognized.
 - `src/mcp_server.py` — local stdio `MCPServer` exposing exactly
-  `get_current_weather`, `get_stock_quote`, and `get_kite_trade_history`.
+  `get_current_weather`, `get_stock_quote`, `get_kite_trade_history`, and
+  `search_web`.
 - `src/weather.py` — Open-Meteo geocoding/current conditions and weather-code
   descriptions. `Bangalore` and `Banglore` normalize to Bengaluru.
 - `src/stocks.py` — Alpha Vantage U.S. ticker validation, quote lookup, and
   provider/rate-limit/network error handling.
+- `src/web_search.py` — Tavily Search API requests and source-result validation.
 - `tests/test_app.py` — standard-library `unittest` cases; external APIs are mocked.
 - `requirements.txt` — runtime dependency constraints.
 - `.env.example` — variable names with empty values only.
@@ -143,9 +148,10 @@ Requirements are Python 3.11 or newer. The dependency ranges are declared in
 - `rich>=13.9.4,<15.0.0`
 
 Create a local `.env` yourself with `GEMINI_API_KEY` and
-`ALPHA_VANTAGE_API_KEY`, and optionally `KITE_TRADEBOOK_CSV`. The app loads it
-without replacing already-set environment variables. `.env` is ignored by
-Git; `.env.example` is safe to edit and must contain only empty placeholders.
+`ALPHA_VANTAGE_API_KEY`, and optionally `TAVILY_API_KEY` and
+`KITE_TRADEBOOK_CSV`. The app loads it without replacing already-set
+environment variables. `.env` is ignored by Git; `.env.example` is safe to
+edit and must contain only empty placeholders.
 
 ```powershell
 py -3.11 -m venv .venv
@@ -183,6 +189,10 @@ Type `/exit` to leave the chat.
   expiry or revocation.
 - Alpha Vantage quotes may be delayed. The app reports the latest trading day
   and does not call the quote real-time.
+- Tavily receives the search query; only validated public-source titles,
+  excerpts, and URLs are returned to Gemini. Search results are not a complete
+  or representative measure of online discussion, and raw page content is not
+  requested.
 - Weather and stock provider failures, missing data, and timeouts are returned
   as tool errors rather than fabricated values.
 - Market information is not personalized investment advice.
@@ -192,10 +202,10 @@ Type `/exit` to leave the chat.
 ## Validation
 
 Automated tests must use mocked provider responses. Do not make live Gemini,
-Alpha Vantage, Open-Meteo, or Kite requests during tests.
+Alpha Vantage, Open-Meteo, Tavily, or Kite requests during tests.
 
 ```powershell
-.\.venv\Scripts\python.exe -m py_compile main.py src\mcp_server.py src\weather.py src\stocks.py src\mcp_tools.py src\gemini_stream.py src\kite_auth.py src\kite_tradebook.py
+.\.venv\Scripts\python.exe -m py_compile main.py src\mcp_server.py src\weather.py src\stocks.py src\mcp_tools.py src\gemini_stream.py src\kite_auth.py src\kite_tradebook.py src\web_search.py
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
@@ -207,11 +217,12 @@ They do not test live OAuth or live provider behavior.
 
 ### Last known verification
 
-- Latest local check: Python compilation and all 20 mocked unit tests passed.
-  Tests verify streamed Markdown rendering and combining/paging multiple
-  tradebook files; no live provider requests were made. The tradebook tests
-  cover Kite's `trade_type` and `order_execution_time` export columns; the
-  configured CSV also parsed successfully.
+- Latest local check: Python compilation and all 23 mocked unit tests passed.
+  Tests verify streamed Markdown rendering, Tavily search requests and source
+  validation, and combining/paging multiple tradebook files; no live provider
+  requests were made. The tradebook tests cover Kite's `trade_type` and
+  `order_execution_time` export columns; the configured CSV also parsed
+  successfully.
 - User-reported manual run on 2026-12-31: Gemini answered a simple prompt,
   called the U.S. quote tool, and called the weather tool successfully.
 - That manual run also connected to Kite and discovered its tools. An Indian

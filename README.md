@@ -8,6 +8,8 @@ read-only summary of your Kite holdings.
 
 - Streaming Gemini replies with conversation context while the app is running.
 - Current weather from [Open-Meteo](https://open-meteo.com/) with no API key.
+- Public web search through Tavily for current news and indexed online
+  discussion. Search results are not a complete social-media feed.
 - U.S. ticker quotes from Alpha Vantage `GLOBAL_QUOTE`; quote data may be
   delayed and is not described as real-time.
 - Indian market quotes through Zerodha's official Kite MCP server.
@@ -28,6 +30,7 @@ read-only summary of your Kite holdings.
 - Python 3.11 or newer.
 - A Gemini API key.
 - An Alpha Vantage API key for U.S. stock quotes.
+- A Tavily API key for web search (optional).
 - A secure OS credential store for encrypted Kite OAuth storage
   (Windows Credential Manager on Windows).
 
@@ -49,13 +52,19 @@ Create your own local `.env` file with your API keys:
 ```dotenv
 GEMINI_API_KEY=your_gemini_key
 ALPHA_VANTAGE_API_KEY=your_alpha_vantage_key
+TAVILY_API_KEY=your_tavily_api_key
 KITE_TRADEBOOK_CSV=
 ```
 
 Keep the real `.env` private and local. The checked-in
 [`.env.example`](./.env.example) contains variable names with empty values
-only. To answer historical trade questions, set `KITE_TRADEBOOK_CSV` in your
-local `.env` to either one Kite tradebook CSV or a dedicated folder containing
+only. Set `TAVILY_API_KEY` in your local `.env` to enable web search. Tavily
+receives the search query, and its public result excerpts are sent to Gemini
+to answer. The default fast search uses one credit per request; Tavily's free
+plan currently includes 1,000 credits per month and does not require a credit
+card. Search sources may not represent all online discussion.
+To answer historical trade questions, set `KITE_TRADEBOOK_CSV` in your local
+`.env` to either one Kite tradebook CSV or a dedicated folder containing
 multiple yearly CSV exports. Folder searches include top-level `.csv` files
 and combine them by trade timestamp. Keep the files outside the repository;
 the model cannot choose a file or folder path.
@@ -81,6 +90,7 @@ to end the chat.
 - `Analyze my current Kite positions without double-counting day and net views.`
 - `When did I buy and sell INFY?`
 - `Show today's executed trades for INFY.`
+- `What's being discussed online about silver today?`
 
 For Indian quotes, the assistant uses Kite's `market` tool with quote mode and
 an exchange-qualified symbol. It reports only values and timestamps returned
@@ -105,6 +115,8 @@ exports; current-day fills come from Kite's read-only `all_trades` mode.
   from the configured historical Kite tradebook CSV or CSV folder.
 - [`src/weather.py`](./src/weather.py) and [`src/stocks.py`](./src/stocks.py) — provider
   lookups for local MCP tools.
+- [`src/web_search.py`](./src/web_search.py) — Tavily public-web context
+  lookup with source links.
 - [`tests/test_app.py`](./tests/test_app.py) — mocked unit and MCP integration tests.
 - [`docs/PROJECT_CONTEXT.md`](./docs/PROJECT_CONTEXT.md) — architecture, extension
   guidance, safety rules, and validation status.
@@ -116,7 +128,7 @@ exports; current-day fills come from Kite's read-only `all_trades` mode.
 Compile the application and helper modules:
 
 ```powershell
-.\.venv\Scripts\python.exe -m py_compile main.py src\mcp_server.py src\weather.py src\stocks.py src\mcp_tools.py src\gemini_stream.py src\kite_auth.py src\kite_tradebook.py
+.\.venv\Scripts\python.exe -m py_compile main.py src\mcp_server.py src\weather.py src\stocks.py src\mcp_tools.py src\gemini_stream.py src\kite_auth.py src\kite_tradebook.py src\web_search.py
 ```
 
 Run the mocked test suite:
@@ -125,7 +137,8 @@ Run the mocked test suite:
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
-Tests mock weather and stock provider responses and use in-memory/fake MCP
-clients. They do not make live Gemini, Alpha Vantage, Open-Meteo, or Kite calls
-and do not exercise browser OAuth. For further setup and security details, see
+Tests mock weather, stock, and Tavily Search provider responses and use
+in-memory/fake MCP clients. They do not make live Gemini, Alpha Vantage,
+Open-Meteo, Tavily, or Kite calls and do not exercise browser OAuth. For
+further setup and security details, see
 [`docs/PROJECT_CONTEXT.md`](./docs/PROJECT_CONTEXT.md).

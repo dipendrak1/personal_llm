@@ -24,6 +24,7 @@ import src.mcp_tools as mcp_tools
 import src.kite_tradebook as kite_tradebook
 import src.stocks as stocks
 import src.weather as weather
+import src.web_search as web_search
 
 
 class MockResponse:
@@ -104,6 +105,81 @@ class WeatherAndStockTests(unittest.TestCase):
             with patch("src.stocks.urlopen", side_effect=TimeoutError):
                 with self.assertRaisesRegex(stocks.StockQuoteError, "timed out"):
                     stocks.get_stock_quote("IBM")
+
+class WebSearchTests(unittest.TestCase):
+    def test_tavily_search_uses_low_cost_request_and_returns_citations(self) -> None:
+        payload = {
+            "results": [
+                {
+                    "title": "Silver market discussion",
+                    "url": "https://example.com/silver",
+                    "content": "Recent silver commentary &amp; analysis.",
+                    "published_date": "2026-12-30",
+                }
+            ]
+        }
+        with patch.dict("os.environ", {"TAVILY_API_KEY": "test-key"}, clear=True):
+            with patch(
+                "src.web_search.urlopen", return_value=MockResponse(payload)
+            ) as open_url:
+                result = web_search.search_web("  silver discussion  ")
+
+        request = open_url.call_args.args[0]
+        request_body = json.loads(request.data)
+        self.assertEqual(request.full_url, web_search.TAVILY_SEARCH_URL)
+        self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request_body["query"], "silver discussion")
+        self.assertEqual(request_body["search_depth"], "fast")
+        self.assertEqual(request_body["max_results"], 5)
+        self.assertFalse(request_body["include_answer"])
+        self.assertFalse(request_body["include_raw_content"])
+        self.assertEqual(result["results"][0]["url"], "https://example.com/silver")
+        self.assertEqual(
+            result["results"][0]["content"],
+            "Recent silver commentary & analysis.",
+        )
+        self.assertEqual(result["results"][0]["published_date"], "2026-12-30")
+        self.assertIn("not a complete", result["coverage_note"])
+
+    def test_tavily_search_reports_missing_key_and_invalid_sources(self) -> None:
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaisesRegex(
+                web_search.TavilySearchError, "TAVILY_API_KEY"
+            ):
+                web_search.search_web("silver")
+
+        invalid_response = {
+            "results": [
+                {
+                    "title": "Invalid source",
+                    "url": "javascript:alert(1)",
+                    "content": "Untrusted snippet.",
+                }
+            ]
+        }
+        with patch.dict("os.environ", {"TAVILY_API_KEY": "test-key"}, clear=True):
+            with patch(
+                "src.web_search.urlopen",
+                return_value=MockResponse(invalid_response),
+            ):
+                with self.assertRaisesRegex(
+                    web_search.TavilySearchError, "invalid search result"
+                ):
+                    web_search.search_web("silver")
+
+    def test_tavily_search_surfaces_rate_limit(self) -> None:
+        from urllib.error import HTTPError
+
+        error = HTTPError(
+            web_search.TAVILY_SEARCH_URL, 429, "rate limited", {}, None
+        )
+        with patch.dict("os.environ", {"TAVILY_API_KEY": "test-key"}, clear=True):
+            with patch("src.web_search.urlopen", side_effect=error):
+                with self.assertRaisesRegex(
+                    web_search.TavilySearchError, "rate limit"
+                ):
+                    web_search.search_web("silver")
 
 
 class KiteTradebookTests(unittest.TestCase):
@@ -249,30 +325,65 @@ class MCPIntegrationTests(unittest.TestCase):
                                 "wind_speed_10m": 4, "wind_direction_10m": 90}}
         quote = {"Global Quote": {"01. symbol": "IBM", "05. price": "300.00",
                                   "07. latest trading day": "2026-12-30"}}
+        search = {
+            "results": [
+                {
+                    "title": "Silver news",
+                    "url": "https://example.com/silver",
+                    "content": "Public discussion excerpt.",
+                }
+            ]
+        }
         with patch("src.weather.urlopen", side_effect=[MockResponse(geocoding), MockResponse(forecast)]):
-            with patch.dict("os.environ", {"ALPHA_VANTAGE_API_KEY": "test-key"}):
+            with patch.dict(
+                "os.environ",
+                {
+                    "ALPHA_VANTAGE_API_KEY": "test-key",
+                    "TAVILY_API_KEY": "test-key",
+                },
+            ):
                 with patch("src.stocks.urlopen", return_value=MockResponse(quote)):
-                    async def exercise() -> tuple[list[str], object, object]:
-                        async with Client(self.server.mcp, raise_exceptions=True) as client:
-                            tools = await client.list_tools()
-                            weather_result = await client.call_tool(
-                                "get_current_weather", {"location": "Boston"}
-                            )
-                            quote_result = await client.call_tool(
-                                "get_stock_quote", {"symbol": "IBM"}
-                            )
-                            return [tool.name for tool in tools.tools], weather_result, quote_result
+                    with patch(
+                        "src.web_search.urlopen", return_value=MockResponse(search)
+                    ):
+                        async def exercise() -> tuple[list[str], object, object, object]:
+                            async with Client(self.server.mcp, raise_exceptions=True) as client:
+                                tools = await client.list_tools()
+                                weather_result = await client.call_tool(
+                                    "get_current_weather", {"location": "Boston"}
+                                )
+                                quote_result = await client.call_tool(
+                                    "get_stock_quote", {"symbol": "IBM"}
+                                )
+                                search_result = await client.call_tool(
+                                    "search_web", {"query": "silver"}
+                                )
+                                return (
+                                    [tool.name for tool in tools.tools],
+                                    weather_result,
+                                    quote_result,
+                                    search_result,
+                                )
 
-                    names, weather_result, quote_result = asyncio.run(exercise())
+                        names, weather_result, quote_result, search_result = asyncio.run(
+                            exercise()
+                        )
 
         self.assertCountEqual(
             names,
-            ["get_current_weather", "get_stock_quote", "get_kite_trade_history"],
+            [
+                "get_current_weather",
+                "get_stock_quote",
+                "get_kite_trade_history",
+                "search_web",
+            ],
         )
         self.assertFalse(weather_result.is_error)
         self.assertIn("Open-Meteo", weather_result.content[0].text)
         self.assertFalse(quote_result.is_error)
         self.assertIn("may be delayed", quote_result.content[0].text)
+        self.assertFalse(search_result.is_error)
+        self.assertIn("https://example.com/silver", search_result.content[0].text)
 
 
 class RoutingTests(unittest.TestCase):

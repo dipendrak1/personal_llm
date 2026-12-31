@@ -20,6 +20,7 @@ try:
     )
     from .stocks import StockQuoteError, get_stock_quote as lookup_stock_quote
     from .weather import WeatherLookupError, get_current_weather as lookup_weather
+    from .web_search import TavilySearchError, search_web as lookup_web_search
 except ImportError:
     from kite_tradebook import (
         TradebookError,
@@ -27,14 +28,15 @@ except ImportError:
     )
     from stocks import StockQuoteError, get_stock_quote as lookup_stock_quote
     from weather import WeatherLookupError, get_current_weather as lookup_weather
+    from web_search import TavilySearchError, search_web as lookup_web_search
 
 
 load_dotenv(Path(__file__).with_name(".env"), override=False)
 mcp = MCPServer(
     "Personal Market Chat Local Tools",
     instructions=(
-        "Provides weather, read-only U.S. stock quotes, and read-only queries "
-        "against user-configured Kite tradebook CSV exports."
+        "Provides weather, read-only U.S. stock quotes, public web search, and "
+        "read-only queries against user-configured Kite tradebook CSV exports."
     ),
 )
 
@@ -72,6 +74,19 @@ def get_kite_trade_history(
     try:
         return lookup_trade_history(symbol, from_date, to_date, offset, limit)
     except TradebookError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@mcp.tool()
+def search_web(query: str) -> dict[str, Any]:
+    """Search public web sources for current news and online discussion.
+
+    Returns a small set of source titles, URLs, and excerpts; it is not a full
+    social-media feed or representative sentiment measurement.
+    """
+    try:
+        return lookup_web_search(query)
+    except TavilySearchError as exc:
         raise ToolError(str(exc)) from exc
 
 
