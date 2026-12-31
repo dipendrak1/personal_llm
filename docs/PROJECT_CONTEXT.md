@@ -19,6 +19,8 @@ Google Gemini using the Interactions API and lets Gemini call MCP tools for:
 - Indian market quotes, profile, holdings, positions, and current-day fills
   through Zerodha's hosted Kite MCP server. Historical executions can be
   searched from a locally configured tradebook CSV or folder of annual exports.
+- Read-only MFCentral scheme holdings and complete transaction queries from a
+  locally configured detailed-report XLSX workbook.
 
 The configured Gemini model is `gemini-3.5-flash-lite`, set by `MODEL` in
 `main.py` for lower latency. It supports function calling and is described by
@@ -32,11 +34,12 @@ does not make the model layer provider-independent by itself.
 ## How one chat turn works
 
 1. `main.py` starts the local stdio MCP server and connects to Kite with
-   browser OAuth.
+   browser OAuth. The local server reads only user-configured files for Kite
+   trade history and MFCentral holdings.
 2. `src/mcp_tools.py` discovers local tools and Kite tools, then exposes only
    Kite's read-only `market`, restricted `portfolio`, and restricted `orders`
-   tools to Gemini. Local tools include weather, U.S. quotes, tradebook
-   history, and Tavily web search.
+   tools to Gemini. Local tools include weather, U.S. quotes, Kite tradebook
+   history, MFCentral holdings/transactions, and Tavily web search.
    The `portfolio` schema permits only `profile`, full `holdings`, and
    `positions` modes; margins is rejected before routing.
 3. Gemini receives the user message, tool declarations, and (after the first
@@ -73,9 +76,12 @@ normal path for models that return complete function-call arguments.
 - `src/kite_tradebook.py` — filters and pages a user-configured Kite tradebook
   CSV or folder of CSVs without accepting file paths from Gemini. Kite's
   `trade_type` and `order_execution_time` export columns are recognized.
-- `src/mcp_server.py` — local stdio `MCPServer` exposing exactly
-  `get_current_weather`, `get_stock_quote`, `get_kite_trade_history`, and
-  `search_web`.
+- `src/mcp_server.py` — local stdio `MCPServer` exposing weather, U.S. quote,
+  Kite trade history, MFCentral holdings/transaction queries, and public
+  web-search tools.
+- `src/mf_holdings.py` — read-only parsing of the configured MFCentral
+  detailed-report XLSX for all portfolio columns, transaction history with
+  filters and pagination, and the latest purchase/SIP-like contribution.
 - `src/weather.py` — Open-Meteo geocoding/current conditions and weather-code
   descriptions. `Bangalore` and `Banglore` normalize to Bengaluru.
 - `src/stocks.py` — Alpha Vantage U.S. ticker validation, quote lookup, and
@@ -128,6 +134,20 @@ include top-level `.csv` files, combine them by timestamp, then filter and
 paginate. The model cannot provide or change this path. Files remain local,
 while matching execution rows are sent to Gemini when requested.
 
+MFCentral holdings use `MF_CAS_XLSX` to select one local detailed-report
+workbook. The model cannot provide or change that path. The tool reads only the
+`Portfolio Details` sheet for all current holdings columns. The
+`get_mf_transactions` tool returns every `Transaction Details` column and
+supports scheme, description, and date filters plus pagination (up to 500 rows
+per page; the default returns up to 500). Fetch every page for whole-period
+answers. `get_mf_latest_contribution` is a shortcut that matches
+purchase/SIP/subscription/systematic/contribution/lump-sum descriptions and
+excludes switches/STP, dividends and reinvestments, redemptions, reversals,
+refunds, and withdrawals. It returns only transactions on the latest matching
+date and the workbook's transaction date range. Folio numbers are available
+for analysis but should not be surfaced unless requested. The export's date
+coverage may be limited, so do not infer holdings or transactions outside it.
+
 ### Change Gemini behavior
 
 Keep the system instruction, streaming request, tool declarations, function
@@ -141,6 +161,7 @@ Requirements are Python 3.11 or newer. The dependency ranges are declared in
 `requirements.txt`:
 
 - `google-genai>=3.12.0`
+- `openpyxl>=3.1,<4.0`
 - `keyring>=25.6.0,<27.0.0`
 - `mcp>=2.0.0,<3.0.0`
 - `python-dotenv>=1.0.0,<2.0.0`
@@ -148,10 +169,11 @@ Requirements are Python 3.11 or newer. The dependency ranges are declared in
 - `rich>=13.9.4,<15.0.0`
 
 Create a local `.env` yourself with `GEMINI_API_KEY` and
-`ALPHA_VANTAGE_API_KEY`, and optionally `TAVILY_API_KEY` and
-`KITE_TRADEBOOK_CSV`. The app loads it without replacing already-set
-environment variables. `.env` is ignored by Git; `.env.example` is safe to
-edit and must contain only empty placeholders.
+`ALPHA_VANTAGE_API_KEY`, and optionally `TAVILY_API_KEY`,
+`KITE_TRADEBOOK_CSV`, and `MF_CAS_XLSX`. Set `MF_CAS_XLSX` to the full path of
+the MFCentral detailed-report workbook. The app loads it without replacing
+already-set environment variables. `.env` is ignored by Git; `.env.example` is
+safe to edit and must contain only empty placeholders.
 
 ```powershell
 py -3.11 -m venv .venv
@@ -183,6 +205,13 @@ Type `/exit` to leave the chat.
   fills. No other orders modes are exposed. Keep all tradebook exports outside
   the repository; only matching paginated results are sent to Gemini when
   requested.
+- MFCentral holdings are read from the locally configured `MF_CAS_XLSX`
+  workbook. The tool returns scheme names, AMC/category, invested/current
+  values, returns, units, and folio numbers. The transaction tool returns
+  complete rows from the `Transaction Details` sheet when requested; the
+  latest-contribution tool returns only its matching latest-date rows. Keep
+  the workbook outside the repository; only requested tool results are sent
+  to Gemini, and do not reveal folio numbers unless asked.
 - `kite_auth.py` performs a disposable credential-store round-trip check and
   deletes the test entry. The actual encryption key remains in the OS
   credential store. Kite OAuth may require browser authorization again after
@@ -201,28 +230,30 @@ Type `/exit` to leave the chat.
 
 ## Validation
 
-Automated tests must use mocked provider responses. Do not make live Gemini,
-Alpha Vantage, Open-Meteo, Tavily, or Kite requests during tests.
+Automated tests use mocked provider responses and synthetic XLSX fixtures; do
+not read the user's configured MFCentral workbook during tests. Do not make live
+Gemini, Alpha Vantage, Open-Meteo, Tavily, or Kite requests during tests.
 
 ```powershell
-.\.venv\Scripts\python.exe -m py_compile main.py src\mcp_server.py src\weather.py src\stocks.py src\mcp_tools.py src\gemini_stream.py src\kite_auth.py src\kite_tradebook.py src\web_search.py
+.\.venv\Scripts\python.exe -m py_compile main.py src\mcp_server.py src\weather.py src\stocks.py src\mcp_tools.py src\gemini_stream.py src\kite_auth.py src\kite_tradebook.py src\mf_holdings.py src\web_search.py
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
 The tests cover local MCP discovery and mocked calls, mocked weather/quote
-responses, Kite tradebook single-file and multi-file reads, read-only Kite-tool
-filtering, schema conversion, argument validation, routing/results/errors, and
-Gemini stream parsing/fallback.
+responses, Kite tradebook single-file and multi-file reads, MFCentral XLSX
+holdings, full transaction filtering/pagination, and contribution parsing,
+read-only Kite-tool filtering, schema conversion, argument validation,
+routing/results/errors, and Gemini stream parsing/fallback.
 They do not test live OAuth or live provider behavior.
 
 ### Last known verification
 
-- Latest local check: Python compilation and all 23 mocked unit tests passed.
+- Latest local check: Python compilation and all 28 mocked unit tests passed.
   Tests verify streamed Markdown rendering, Tavily search requests and source
-  validation, and combining/paging multiple tradebook files; no live provider
-  requests were made. The tradebook tests cover Kite's `trade_type` and
-  `order_execution_time` export columns; the configured CSV also parsed
-  successfully.
+  validation, Kite tradebook parsing, and MFCentral holdings/transaction
+  filtering and pagination. The local MFCentral report parsed with the expected
+  output shape; no holdings or transaction values were printed and no live
+  provider requests were made.
 - User-reported manual run on 2026-12-31: Gemini answered a simple prompt,
   called the U.S. quote tool, and called the weather tool successfully.
 - That manual run also connected to Kite and discovered its tools. An Indian

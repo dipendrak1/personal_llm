@@ -22,6 +22,7 @@ import main
 import src.gemini_stream as gemini_stream
 import src.mcp_tools as mcp_tools
 import src.kite_tradebook as kite_tradebook
+import src.mf_holdings as mf_holdings
 import src.stocks as stocks
 import src.weather as weather
 import src.web_search as web_search
@@ -287,6 +288,205 @@ class KiteTradebookTests(unittest.TestCase):
                     kite_tradebook.get_kite_trade_history()
 
 
+class MFHoldingsTests(unittest.TestCase):
+    HEADERS = (
+        "Scheme Name",
+        "AMC Name",
+        "Category",
+        "Folio No.",
+        "Invested Value",
+        "Current Value",
+        "Returns",
+        "Units",
+    )
+
+    @staticmethod
+    def _write_report(path: Path, *, valid_headers: bool = True) -> None:
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Portfolio Details"
+        headers = (
+            MFHoldingsTests.HEADERS
+            if valid_headers
+            else ("Scheme", "Current Value")
+        )
+        for column, value in enumerate(headers, start=1):
+            sheet.cell(row=12, column=column, value=value)
+        if valid_headers:
+            sheet.append([])
+            sheet.append(
+                [
+                    "Example Equity Fund",
+                    "Example AMC",
+                    "Equity",
+                    "folio-private",
+                    1000,
+                    1250.5,
+                    250.5,
+                    10.25,
+                ]
+            )
+            sheet.append(
+                ["Grand Total", None, None, None, 1000, 1250.5, 250.5, 10.25]
+            )
+            transactions = workbook.create_sheet("Transaction Details")
+            transaction_headers = (
+                "Scheme Name",
+                "Transaction Description",
+                "Date",
+                "NAV",
+                "Units",
+                "Amount",
+            )
+            for column, value in enumerate(transaction_headers, start=1):
+                transactions.cell(row=9, column=column, value=value)
+            transactions.append(
+                [
+                    "Example Equity Fund",
+                    "Purchase",
+                    "01-MAR-2026",
+                    100,
+                    2,
+                    200,
+                ]
+            )
+            transactions.append(
+                [
+                    "Example Growth Fund",
+                    "Switch In",
+                    "01-APR-2026",
+                    150,
+                    3,
+                    450,
+                ]
+            )
+            transactions.append(
+                [
+                    "Example SIP Fund",
+                    "SIP Purchase",
+                    "10-MAR-2026",
+                    50,
+                    10,
+                    500,
+                ]
+            )
+            transactions.append(
+                [
+                    "Example Debt Fund",
+                    "Fresh Purchase",
+                    "10-MAR-2026",
+                    25,
+                    20,
+                    500,
+                ]
+            )
+        workbook.save(path)
+        workbook.close()
+
+    def test_reads_scheme_holdings_without_returning_folio_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "mfc-report.xlsx"
+            self._write_report(path)
+            with patch.dict("os.environ", {"MF_CAS_XLSX": str(path)}):
+                result = mf_holdings.get_mf_holdings()
+
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(
+            result["holdings"],
+            [
+                {
+                    "scheme_name": "Example Equity Fund",
+                    "folio_no": "folio-private",
+                    "amc_name": "Example AMC",
+                    "category": "Equity",
+                    "invested_value": 1000,
+                    "current_value": 1250.5,
+                    "returns": 250.5,
+                    "units": 10.25,
+                }
+            ],
+        )
+        self.assertEqual(result["holdings"][0]["folio_no"], "folio-private")
+
+    def test_transaction_tool_returns_all_columns_and_pages_filtered_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "mfc-report.xlsx"
+            self._write_report(path)
+            with patch.dict("os.environ", {"MF_CAS_XLSX": str(path)}):
+                first_page = mf_holdings.get_mf_transactions(limit=2)
+                second_page = mf_holdings.get_mf_transactions(offset=2, limit=2)
+                filtered = mf_holdings.get_mf_transactions(
+                    scheme_name="sip",
+                    description="purchase",
+                    from_date="2026-03-01",
+                    to_date="2026-03-31",
+                )
+
+        self.assertEqual(first_page["pagination"]["total"], 4)
+        self.assertTrue(first_page["pagination"]["has_more"])
+        self.assertEqual(len(first_page["transactions"]), 2)
+        self.assertFalse(second_page["pagination"]["has_more"])
+        self.assertEqual(len(second_page["transactions"]), 2)
+        self.assertEqual(
+            set(first_page["transactions"][0]),
+            {
+                "scheme_name",
+                "transaction_description",
+                "date",
+                "nav",
+                "units",
+                "amount",
+            },
+        )
+        self.assertEqual(filtered["pagination"]["total"], 1)
+        self.assertEqual(
+            filtered["transactions"][0]["scheme_name"], "Example SIP Fund"
+        )
+        self.assertEqual(
+            first_page["transaction_date_range"],
+            {"from": "2026-03-01", "to": "2026-04-01"},
+        )
+
+    def test_latest_contribution_uses_purchase_and_sip_rows_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "mfc-report.xlsx"
+            self._write_report(path)
+            with patch.dict("os.environ", {"MF_CAS_XLSX": str(path)}):
+                result = mf_holdings.get_mf_latest_contribution()
+
+        self.assertEqual(result["latest_contribution_date"], "2026-03-10")
+        self.assertEqual(
+            [item["scheme_name"] for item in result["latest_contributions"]],
+            ["Example SIP Fund", "Example Debt Fund"],
+        )
+        self.assertEqual(
+            result["transaction_date_range"],
+            {"from": "2026-03-01", "to": "2026-04-01"},
+        )
+        self.assertNotIn("folio_no", result["latest_contributions"][0])
+
+    def test_reports_missing_configuration_and_invalid_workbooks(self) -> None:
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaisesRegex(mf_holdings.MFCasError, "MF_CAS_XLSX"):
+                mf_holdings.get_mf_holdings()
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "bad.xlsx"
+            path.write_text("not an xlsx", encoding="utf-8")
+            with patch.dict("os.environ", {"MF_CAS_XLSX": str(path)}):
+                with self.assertRaisesRegex(mf_holdings.MFCasError, "valid XLSX"):
+                    mf_holdings.get_mf_holdings()
+
+            self._write_report(path, valid_headers=False)
+            with patch.dict("os.environ", {"MF_CAS_XLSX": str(path)}):
+                with self.assertRaisesRegex(
+                    mf_holdings.MFCasError, "missing the expected headers"
+                ):
+                    mf_holdings.get_mf_holdings()
+
+
 class MCPIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -315,6 +515,52 @@ class MCPIntegrationTests(unittest.TestCase):
         self.assertFalse(result.is_error)
         payload = json.loads(result.content[0].text)
         self.assertEqual(payload["trades"][0]["transaction_type"], "BUY")
+
+    def test_mf_holdings_tool_is_registered_and_reads_configured_report(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "mfc-report.xlsx"
+            MFHoldingsTests._write_report(path)
+
+            async def exercise() -> tuple[list[str], object, object, object]:
+                async with Client(self.server.mcp, raise_exceptions=True) as client:
+                    tools = await client.list_tools()
+                    holdings_result = await client.call_tool("get_mf_holdings", {})
+                    contribution_result = await client.call_tool(
+                        "get_mf_latest_contribution", {}
+                    )
+                    transactions_result = await client.call_tool(
+                        "get_mf_transactions", {}
+                    )
+                    return (
+                        [tool.name for tool in tools.tools],
+                        holdings_result,
+                        contribution_result,
+                        transactions_result,
+                    )
+
+            with patch.dict("os.environ", {"MF_CAS_XLSX": str(path)}):
+                (
+                    names,
+                    holdings_result,
+                    contribution_result,
+                    transactions_result,
+                ) = asyncio.run(exercise())
+
+        self.assertIn("get_mf_holdings", names)
+        self.assertIn("get_mf_latest_contribution", names)
+        self.assertIn("get_mf_transactions", names)
+        self.assertFalse(holdings_result.is_error)
+        self.assertFalse(contribution_result.is_error)
+        self.assertFalse(transactions_result.is_error)
+        holdings_payload = json.loads(holdings_result.content[0].text)
+        contribution_payload = json.loads(contribution_result.content[0].text)
+        transactions_payload = json.loads(transactions_result.content[0].text)
+        self.assertEqual(holdings_payload["count"], 1)
+        self.assertEqual(
+            contribution_payload["latest_contribution_date"], "2026-03-10"
+        )
+        self.assertEqual(holdings_payload["holdings"][0]["folio_no"], "folio-private")
+        self.assertEqual(transactions_payload["pagination"]["total"], 4)
 
     def test_local_server_discovery_and_mocked_tool_calls(self) -> None:
         geocoding = {"results": [{"name": "Boston", "country": "United States",
@@ -375,6 +621,9 @@ class MCPIntegrationTests(unittest.TestCase):
                 "get_current_weather",
                 "get_stock_quote",
                 "get_kite_trade_history",
+                "get_mf_holdings",
+                "get_mf_latest_contribution",
+                "get_mf_transactions",
                 "search_web",
             ],
         )
