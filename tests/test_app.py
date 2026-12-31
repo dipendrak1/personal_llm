@@ -622,6 +622,28 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("Gemini>", output.getvalue())
         self.assertIn("Hello", output.getvalue())
 
+    def test_streamed_gemini_markdown_is_rendered_for_readability(self) -> None:
+        text_events = [
+            genai_interactions.StepDelta.model_validate({
+                "event_type": "step.delta",
+                "index": 0,
+                "delta": {"type": "text", "text": "## Summary\n\n- **Clear**"},
+            }),
+            genai_interactions.InteractionCompletedEvent.model_validate({
+                "event_type": "interaction.completed",
+                "interaction": {"id": "interaction-markdown", "status": "completed", "steps": []},
+            }),
+        ]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            gemini_stream.collect_stream_response(text_events)
+
+        rendered = output.getvalue()
+        self.assertIn("Summary", rendered)
+        self.assertIn("Clear", rendered)
+        self.assertNotIn("## Summary", rendered)
+        self.assertNotIn("**Clear**", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

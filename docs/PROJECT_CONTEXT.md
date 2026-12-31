@@ -36,9 +36,9 @@ does not make the model layer provider-independent by itself.
    `positions` modes; margins is rejected before routing.
 3. Gemini receives the user message, tool declarations, and (after the first
    turn) `previous_interaction_id`.
-4. `src/gemini_stream.py` prints streamed text and assembles streamed function
-   argument fragments. It also reads function calls from the completed event
-   as a fallback.
+4. `src/gemini_stream.py` renders streamed text as Markdown in a live terminal
+   panel and assembles streamed function argument fragments. It also reads
+   function calls from the completed event as a fallback.
 5. `src/mcp_tools.py` validates each call against its MCP input schema, sends it
    to the owning MCP client, and packages the result with the original call ID
    and error status.
@@ -61,8 +61,8 @@ normal path for models that return complete function-call arguments.
   MCP client lifecycles, and orchestration of the chat/tool loop.
 - `src/mcp_tools.py` — MCP tool discovery, Gemini function declaration conversion,
   Kite allowlist, argument validation, MCP routing, and result normalization.
-- `src/gemini_stream.py` — extraction of streamed Gemini text, function argument
-  deltas, call IDs, and completed-event fallback.
+- `src/gemini_stream.py` — streamed Gemini Markdown display, extraction of
+  function argument deltas and call IDs, and completed-event fallback.
 - `src/kite_auth.py` — per-user OAuth directory selection and secure OS keyring
   validation/key creation.
 - `src/kite_tradebook.py` — filters and pages a user-configured Kite tradebook
@@ -136,6 +136,7 @@ Requirements are Python 3.11 or newer. The dependency ranges are declared in
 - `mcp>=2.0.0,<3.0.0`
 - `python-dotenv>=1.0.0,<2.0.0`
 - `colorama>=0.4.6,<1.0.0`
+- `rich>=13.9.4,<15.0.0`
 
 Create a local `.env` yourself with `GEMINI_API_KEY` and
 `ALPHA_VANTAGE_API_KEY`, and optionally `KITE_TRADEBOOK_CSV`. The app loads it
@@ -148,8 +149,9 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe .\main.py
 ```
 
-The terminal shows typed user input in cyan and Gemini output in green.
-Connection/tool progress uses stderr; routine HTTP request logs are suppressed.
+The terminal shows typed user input in cyan and Gemini output in a live,
+green-bordered Markdown panel. Connection/tool progress uses stderr; routine
+HTTP request logs are suppressed.
 Type `/exit` to leave the chat.
 
 ## Security and data behavior
@@ -198,10 +200,10 @@ They do not test live OAuth or live provider behavior.
 
 ### Last known verification
 
-- Latest local check: Python compilation and all 17 mocked unit tests passed.
+- Latest local check: Python compilation and all 19 mocked unit tests passed.
+  Tests verify streamed Markdown rendering; no live provider requests were made.
   The tradebook tests cover Kite's `trade_type` and `order_execution_time`
-  export columns; the configured CSV also parsed successfully. No live
-  provider requests were made.
+  export columns; the configured CSV also parsed successfully.
 - User-reported manual run on 2026-12-31: Gemini answered a simple prompt,
   called the U.S. quote tool, and called the weather tool successfully.
 - That manual run also connected to Kite and discovered its tools. An Indian

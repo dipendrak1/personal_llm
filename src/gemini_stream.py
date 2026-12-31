@@ -6,7 +6,10 @@ import json
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from colorama import Fore, Style
+from rich.console import Console
+from rich.live import Live
+from rich.markdown import Markdown
+from rich.panel import Panel
 
 
 def _field(value: Any, name: str, default: Any = None) -> Any:
@@ -63,6 +66,10 @@ def _text_from_interaction(interaction: Any) -> str:
     return "".join(parts)
 
 
+def _response_panel(text: str) -> Panel:
+    return Panel(Markdown(text), title="Gemini>", border_style="green", padding=(0, 1))
+
+
 def collect_stream_response(
     events: Iterable[Any],
 ) -> tuple[str | None, str, list[dict[str, Any]]]:
@@ -74,7 +81,8 @@ def collect_stream_response(
     interaction: Any = None
     interaction_id: str | None = None
     streamed_text: list[str] = []
-    printed_text = False
+    console = Console()
+    live: Live | None = None
 
     def remember_call(call: Any, index: Any = None) -> str | None:
         nonlocal active_key
@@ -97,63 +105,73 @@ def collect_stream_response(
             index_aliases[index] = key
         return key
 
-    for event in events:
-        event_type = str(_field(event, "event_type", _field(event, "type", "")))
-        step = _field(event, "step") or _field(event, "item")
-        if _is_function_call(step):
-            remember_call(step, _field(event, "index"))
+    try:
+        for event in events:
+            event_type = str(_field(event, "event_type", _field(event, "type", "")))
+            step = _field(event, "step") or _field(event, "item")
+            if _is_function_call(step):
+                remember_call(step, _field(event, "index"))
 
-        delta = _field(event, "delta")
-        delta_type = _field(delta, "type")
-        text_delta = None
-        if delta_type in {"text", "text_delta"}:
-            text_delta = _field(delta, "text") or _field(delta, "text_delta")
-        if text_delta is None:
-            text_delta = _field(event, "text_delta")
-        if isinstance(text_delta, str) and text_delta:
-            streamed_text.append(text_delta)
-            if not printed_text:
-                print(f"{Fore.GREEN}Gemini> ", end="", flush=True)
-            print(f"{Fore.GREEN}{text_delta}{Style.RESET_ALL}", end="", flush=True)
-            printed_text = True
+            delta = _field(event, "delta")
+            delta_type = _field(delta, "type")
+            text_delta = None
+            if delta_type in {"text", "text_delta"}:
+                text_delta = _field(delta, "text") or _field(delta, "text_delta")
+            if text_delta is None:
+                text_delta = _field(event, "text_delta")
+            if isinstance(text_delta, str) and text_delta:
+                streamed_text.append(text_delta)
+                if live is None:
+                    live = Live(
+                        _response_panel("".join(streamed_text)),
+                        console=console,
+                        refresh_per_second=10,
+                        vertical_overflow="visible",
+                    )
+                    live.start()
+                else:
+                    live.update(_response_panel("".join(streamed_text)))
 
-        # Argument fragments may identify a call by ID or only by stream index.
-        arguments_delta = _field(delta, "arguments_delta")
-        if not isinstance(arguments_delta, str) and delta_type == "arguments_delta":
-            arguments_delta = _field(delta, "arguments")
-        if not isinstance(arguments_delta, str):
-            arguments_delta = _field(event, "arguments_delta")
-        if isinstance(arguments_delta, str):
-            identity = (
-                _field(delta, "call_id")
-                or _field(event, "call_id")
-                or _field(event, "step_id")
-                or _field(step, "id")
-            )
-            key = aliases.get(str(identity)) if identity is not None else None
-            if key is None:
-                index = _field(event, "index")
-                key = index_aliases.get(index) if isinstance(index, int) else None
-            if key is None:
-                key = active_key
-            if key is None:
-                key = f"stream-call-{len(calls) + 1}"
-                calls[key] = {"call_id": None, "name": None, "delta": ""}
-                active_key = key
-            calls[key]["delta"] += arguments_delta
-            delta_name = _field(delta, "name") or _field(event, "name")
-            if delta_name:
-                calls[key]["name"] = str(delta_name)
+            # Argument fragments may identify a call by ID or only by stream index.
+            arguments_delta = _field(delta, "arguments_delta")
+            if not isinstance(arguments_delta, str) and delta_type == "arguments_delta":
+                arguments_delta = _field(delta, "arguments")
+            if not isinstance(arguments_delta, str):
+                arguments_delta = _field(event, "arguments_delta")
+            if isinstance(arguments_delta, str):
+                identity = (
+                    _field(delta, "call_id")
+                    or _field(event, "call_id")
+                    or _field(event, "step_id")
+                    or _field(step, "id")
+                )
+                key = aliases.get(str(identity)) if identity is not None else None
+                if key is None:
+                    index = _field(event, "index")
+                    key = index_aliases.get(index) if isinstance(index, int) else None
+                if key is None:
+                    key = active_key
+                if key is None:
+                    key = f"stream-call-{len(calls) + 1}"
+                    calls[key] = {"call_id": None, "name": None, "delta": ""}
+                    active_key = key
+                calls[key]["delta"] += arguments_delta
+                delta_name = _field(delta, "name") or _field(event, "name")
+                if delta_name:
+                    calls[key]["name"] = str(delta_name)
 
-        completed_interaction = _field(event, "interaction")
-        if completed_interaction is not None:
-            interaction = completed_interaction
-        if "completed" in event_type and interaction is None:
-            interaction = event
-        if interaction is not None:
-            found_id = _field(interaction, "id")
-            if found_id is not None:
-                interaction_id = str(found_id)
+            completed_interaction = _field(event, "interaction")
+            if completed_interaction is not None:
+                interaction = completed_interaction
+            if "completed" in event_type and interaction is None:
+                interaction = event
+            if interaction is not None:
+                found_id = _field(interaction, "id")
+                if found_id is not None:
+                    interaction_id = str(found_id)
+    finally:
+        if live is not None:
+            live.stop()
 
     # Completed events are authoritative and also cover models that send no deltas.
     if interaction is not None:
@@ -190,7 +208,7 @@ def collect_stream_response(
     if not text and interaction is not None:
         text = _text_from_interaction(interaction)
         if text:
-            print(f"{Fore.GREEN}Gemini> {text}{Style.RESET_ALL}", end="", flush=True)
-    if printed_text or text:
-        print()
+            console.print(_response_panel(text))
+    elif live is None and text:
+        console.print(_response_panel(text))
     return interaction_id, text, normalized_calls

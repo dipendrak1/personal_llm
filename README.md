@@ -19,7 +19,8 @@ read-only summary of your Kite holdings.
 - Historical executions can be searched from a local Kite tradebook CSV.
   Matching rows and Kite profile/portfolio data are sent to Gemini only when
   needed for the requested analysis.
-- Cyan user input, green Gemini output, and progress logs on stderr.
+- Streamed Gemini replies rendered as readable Markdown panels, cyan user input,
+  and progress logs on stderr.
 
 ## Requirements
 
