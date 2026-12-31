@@ -24,6 +24,13 @@ try:
         get_mf_latest_contribution as lookup_latest_mf_contribution,
         get_mf_transactions as lookup_mf_transactions,
     )
+    from .mf_valuation import (
+        MFValuationError,
+        get_mf_current_valuation as lookup_mf_current_valuation,
+        get_mf_historical_nav as lookup_mf_historical_nav,
+        get_mf_latest_nav as lookup_mf_latest_nav,
+        search_mf_schemes as lookup_mf_schemes,
+    )
     from .stocks import StockQuoteError, get_stock_quote as lookup_stock_quote
     from .weather import WeatherLookupError, get_current_weather as lookup_weather
     from .web_search import TavilySearchError, search_web as lookup_web_search
@@ -38,6 +45,13 @@ except ImportError:
         get_mf_latest_contribution as lookup_latest_mf_contribution,
         get_mf_transactions as lookup_mf_transactions,
     )
+    from mf_valuation import (
+        MFValuationError,
+        get_mf_current_valuation as lookup_mf_current_valuation,
+        get_mf_historical_nav as lookup_mf_historical_nav,
+        get_mf_latest_nav as lookup_mf_latest_nav,
+        search_mf_schemes as lookup_mf_schemes,
+    )
     from stocks import StockQuoteError, get_stock_quote as lookup_stock_quote
     from weather import WeatherLookupError, get_current_weather as lookup_weather
     from web_search import TavilySearchError, search_web as lookup_web_search
@@ -49,7 +63,8 @@ mcp = MCPServer(
     instructions=(
         "Provides weather, read-only U.S. stock quotes, public web search, and "
         "read-only Kite tradebook CSV and MFCentral holdings/transaction "
-        "workbook queries."
+        "workbook queries, MFAPI scheme search, and current/historical NAV "
+        "lookup and valuation."
     ),
 )
 
@@ -96,6 +111,53 @@ def get_mf_holdings() -> dict[str, Any]:
     try:
         return lookup_mf_holdings()
     except MFCasError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@mcp.tool()
+def get_mf_current_valuation() -> dict[str, Any]:
+    """Estimate mutual-fund values from MFCentral units and MFAPI's latest NAV.
+
+    Results include NAV dates and explicitly report ambiguous or unmatched
+    schemes; they are estimates, not live prices.
+    """
+    try:
+        return lookup_mf_current_valuation()
+    except MFValuationError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@mcp.tool()
+def search_mf_schemes(query: str) -> dict[str, Any]:
+    """Search MFAPI for official mutual-fund names and their scheme codes."""
+    try:
+        return lookup_mf_schemes(query)
+    except MFValuationError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@mcp.tool()
+def get_mf_latest_nav(scheme_code: int) -> dict[str, Any]:
+    """Get the latest published MFAPI NAV using a confirmed scheme code."""
+    try:
+        return lookup_mf_latest_nav(scheme_code)
+    except MFValuationError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@mcp.tool()
+def get_mf_historical_nav(
+    scheme_code: int,
+    from_date: str,
+    to_date: str = "",
+) -> dict[str, Any]:
+    """Get historical NAV for a confirmed scheme code and date or date range.
+
+    Dates use YYYY-MM-DD; if to_date is omitted, only from_date is queried.
+    """
+    try:
+        return lookup_mf_historical_nav(scheme_code, from_date, to_date)
+    except MFValuationError as exc:
         raise ToolError(str(exc)) from exc
 
 

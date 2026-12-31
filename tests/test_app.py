@@ -9,8 +9,10 @@ import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
@@ -23,13 +25,14 @@ import src.gemini_stream as gemini_stream
 import src.mcp_tools as mcp_tools
 import src.kite_tradebook as kite_tradebook
 import src.mf_holdings as mf_holdings
+import src.mf_valuation as mf_valuation
 import src.stocks as stocks
 import src.weather as weather
 import src.web_search as web_search
 
 
 class MockResponse:
-    def __init__(self, value: dict) -> None:
+    def __init__(self, value: Any) -> None:
         self.payload = json.dumps(value).encode("utf-8")
 
     def __enter__(self) -> MockResponse:
@@ -106,6 +109,170 @@ class WeatherAndStockTests(unittest.TestCase):
             with patch("src.stocks.urlopen", side_effect=TimeoutError):
                 with self.assertRaisesRegex(stocks.StockQuoteError, "timed out"):
                     stocks.get_stock_quote("IBM")
+
+
+class MFValuationTests(unittest.TestCase):
+    def test_search_returns_official_scheme_names_and_codes(self) -> None:
+        search_results = [
+            {
+                "schemeCode": 12345,
+                "schemeName": "Example Equity Fund - Direct Plan - Growth",
+            }
+        ]
+        with patch(
+            "src.mf_valuation.urlopen",
+            return_value=MockResponse(search_results),
+        ) as open_url:
+            result = mf_valuation.search_mf_schemes("  Example Equity  ")
+
+        query = parse_qs(urlparse(open_url.call_args.args[0]).query)
+        self.assertEqual(query["q"], ["Example Equity"])
+        self.assertEqual(
+            result["matches"],
+            [
+                {
+                    "scheme_code": 12345,
+                    "scheme_name": "Example Equity Fund - Direct Plan - Growth",
+                }
+            ],
+        )
+        self.assertFalse(result["truncated"])
+
+    def test_latest_nav_can_be_looked_up_by_scheme_code(self) -> None:
+        latest_nav = {
+            "meta": {"scheme_name": "Example Equity Fund - Direct Plan - Growth"},
+            "data": [{"date": "31-12-2026", "nav": "125.50000"}],
+        }
+        with patch(
+            "src.mf_valuation.urlopen",
+            return_value=MockResponse(latest_nav),
+        ) as open_url:
+            result = mf_valuation.get_mf_latest_nav(12345)
+
+        self.assertEqual(
+            open_url.call_args.args[0],
+            f"{mf_valuation.MFAPI_BASE_URL}/12345/latest",
+        )
+        self.assertEqual(result["scheme_code"], 12345)
+        self.assertEqual(
+            result["scheme_name"],
+            "Example Equity Fund - Direct Plan - Growth",
+        )
+        self.assertEqual(result["nav"], 125.5)
+        self.assertEqual(result["nav_date"], "31-12-2026")
+
+    def test_historical_nav_returns_sorted_records_for_requested_date_range(self) -> None:
+        history = {
+            "meta": {"scheme_name": "Example Equity Fund - Direct Plan - Growth"},
+            "data": [
+                {"date": "31-12-2026", "nav": "125.50000"},
+                {"date": "30-12-2026", "nav": "124.25000"},
+            ],
+        }
+        with patch(
+            "src.mf_valuation.urlopen",
+            return_value=MockResponse(history),
+        ) as open_url:
+            result = mf_valuation.get_mf_historical_nav(
+                12345, "2026-12-30", "2026-12-31"
+            )
+
+        query = parse_qs(urlparse(open_url.call_args.args[0]).query)
+        self.assertEqual(query["startDate"], ["2026-12-30"])
+        self.assertEqual(query["endDate"], ["2026-12-31"])
+        self.assertEqual(
+            result["nav_history"],
+            [
+                {"date": "2026-12-30", "nav": 124.25},
+                {"date": "2026-12-31", "nav": 125.5},
+            ],
+        )
+        self.assertEqual(result["count"], 2)
+
+        with self.assertRaisesRegex(mf_valuation.MFValuationError, "on or after"):
+            mf_valuation.get_mf_historical_nav(
+                12345, "2026-12-31", "2026-12-30"
+            )
+
+    def test_values_units_with_unique_latest_nav_and_reports_date(self) -> None:
+        holdings = {
+            "holdings": [
+                {
+                    "scheme_name": (
+                        "Example Equity Fund - Growth Option - Direct Plan"
+                    ),
+                    "units": 10.25,
+                }
+            ]
+        }
+        search_results = [
+            {
+                "schemeCode": 12345,
+                "schemeName": "Example Equity Fund - Direct Plan - Growth",
+            }
+        ]
+        latest_nav = {
+            "status": "SUCCESS",
+            "data": [{"date": "31-12-2026", "nav": "125.50000"}],
+        }
+        with patch("src.mf_valuation.get_mf_holdings", return_value=holdings):
+            with patch(
+                "src.mf_valuation.urlopen",
+                side_effect=[MockResponse(search_results), MockResponse(latest_nav)],
+            ) as open_url:
+                result = mf_valuation.get_mf_current_valuation()
+
+        self.assertEqual(len(open_url.call_args_list), 2)
+        self.assertEqual(
+            result["valuations"][0]["estimated_current_value"], 1286.38
+        )
+        self.assertEqual(result["valuations"][0]["nav_date"], "31-12-2026")
+        self.assertEqual(result["valuation_status"], "complete")
+        self.assertIn("not a live price", result["valuation_note"])
+
+    def test_unmatched_schemes_are_explicit_and_not_guessed(self) -> None:
+        holdings = {"holdings": [{"scheme_name": "Unknown Fund", "units": 2}]}
+        with patch("src.mf_valuation.get_mf_holdings", return_value=holdings):
+            with patch(
+                "src.mf_valuation.urlopen", return_value=MockResponse([])
+            ):
+                result = mf_valuation.get_mf_current_valuation()
+
+        self.assertEqual(result["valuation_status"], "partial")
+        self.assertEqual(result["valuations"], [])
+        self.assertEqual(
+            result["unresolved_schemes"][0]["reason"], "No exact scheme match"
+        )
+        self.assertEqual(result["total_estimated_current_value"], 0)
+
+    def test_reports_mfapi_provider_errors(self) -> None:
+        from urllib.error import HTTPError
+
+        with patch("src.mf_valuation.get_mf_holdings", return_value={"holdings": []}):
+            # An empty portfolio needs no network requests.
+            self.assertEqual(
+                mf_valuation.get_mf_current_valuation()["valuation_status"],
+                "complete",
+            )
+        with patch(
+            "src.mf_valuation.get_mf_holdings",
+            return_value={"holdings": [{"scheme_name": "Example Fund", "units": 1}]},
+        ):
+            with patch(
+                "src.mf_valuation.urlopen",
+                side_effect=HTTPError(
+                    mf_valuation.MFAPI_BASE_URL,
+                    429,
+                    "rate limited",
+                    {},
+                    None,
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    mf_valuation.MFValuationError, "rate limit"
+                ):
+                    mf_valuation.get_mf_current_valuation()
+
 
 class WebSearchTests(unittest.TestCase):
     def test_tavily_search_uses_low_cost_request_and_returns_citations(self) -> None:
@@ -521,10 +688,29 @@ class MCPIntegrationTests(unittest.TestCase):
             path = Path(temporary_directory) / "mfc-report.xlsx"
             MFHoldingsTests._write_report(path)
 
-            async def exercise() -> tuple[list[str], object, object, object]:
+            async def exercise() -> tuple[
+                list[str], object, object, object, object, object, object, object
+            ]:
                 async with Client(self.server.mcp, raise_exceptions=True) as client:
                     tools = await client.list_tools()
                     holdings_result = await client.call_tool("get_mf_holdings", {})
+                    valuation_result = await client.call_tool(
+                        "get_mf_current_valuation", {}
+                    )
+                    search_result = await client.call_tool(
+                        "search_mf_schemes", {"query": "Example Equity"}
+                    )
+                    nav_result = await client.call_tool(
+                        "get_mf_latest_nav", {"scheme_code": 12345}
+                    )
+                    history_result = await client.call_tool(
+                        "get_mf_historical_nav",
+                        {
+                            "scheme_code": 12345,
+                            "from_date": "2026-12-30",
+                            "to_date": "2026-12-31",
+                        },
+                    )
                     contribution_result = await client.call_tool(
                         "get_mf_latest_contribution", {}
                     )
@@ -534,28 +720,91 @@ class MCPIntegrationTests(unittest.TestCase):
                     return (
                         [tool.name for tool in tools.tools],
                         holdings_result,
+                        valuation_result,
+                        search_result,
+                        nav_result,
+                        history_result,
                         contribution_result,
                         transactions_result,
                     )
 
+            search_results = [
+                {
+                    "schemeCode": 12345,
+                    "schemeName": "Example Equity Fund",
+                }
+            ]
+            latest_nav = {
+                "status": "SUCCESS",
+                "data": [{"date": "31-12-2026", "nav": "125.5"}],
+            }
+            searched_schemes = [
+                {
+                    "schemeCode": 12345,
+                    "schemeName": "Example Equity Fund",
+                }
+            ]
+            nav_by_code = {
+                "meta": {"scheme_name": "Example Equity Fund"},
+                "data": [{"date": "31-12-2026", "nav": "125.5"}],
+            }
+            historical_nav = {
+                "meta": {"scheme_name": "Example Equity Fund"},
+                "data": [
+                    {"date": "31-12-2026", "nav": "125.5"},
+                    {"date": "30-12-2026", "nav": "124.25"},
+                ],
+            }
             with patch.dict("os.environ", {"MF_CAS_XLSX": str(path)}):
-                (
-                    names,
-                    holdings_result,
-                    contribution_result,
-                    transactions_result,
-                ) = asyncio.run(exercise())
+                with patch(
+                    "src.mf_valuation.urlopen",
+                    side_effect=[
+                        MockResponse(search_results),
+                        MockResponse(latest_nav),
+                        MockResponse(searched_schemes),
+                        MockResponse(nav_by_code),
+                        MockResponse(historical_nav),
+                    ],
+                ):
+                    (
+                        names,
+                        holdings_result,
+                        valuation_result,
+                        search_result,
+                        nav_result,
+                        history_result,
+                        contribution_result,
+                        transactions_result,
+                    ) = asyncio.run(exercise())
 
         self.assertIn("get_mf_holdings", names)
+        self.assertIn("get_mf_current_valuation", names)
+        self.assertIn("search_mf_schemes", names)
+        self.assertIn("get_mf_latest_nav", names)
+        self.assertIn("get_mf_historical_nav", names)
         self.assertIn("get_mf_latest_contribution", names)
         self.assertIn("get_mf_transactions", names)
         self.assertFalse(holdings_result.is_error)
+        self.assertFalse(valuation_result.is_error)
+        self.assertFalse(search_result.is_error)
+        self.assertFalse(nav_result.is_error)
+        self.assertFalse(history_result.is_error)
         self.assertFalse(contribution_result.is_error)
         self.assertFalse(transactions_result.is_error)
         holdings_payload = json.loads(holdings_result.content[0].text)
+        valuation_payload = json.loads(valuation_result.content[0].text)
+        search_payload = json.loads(search_result.content[0].text)
+        nav_payload = json.loads(nav_result.content[0].text)
+        history_payload = json.loads(history_result.content[0].text)
         contribution_payload = json.loads(contribution_result.content[0].text)
         transactions_payload = json.loads(transactions_result.content[0].text)
         self.assertEqual(holdings_payload["count"], 1)
+        self.assertEqual(
+            valuation_payload["valuations"][0]["estimated_current_value"], 1286.38
+        )
+        self.assertEqual(search_payload["matches"][0]["scheme_code"], 12345)
+        self.assertEqual(nav_payload["nav_date"], "31-12-2026")
+        self.assertEqual(history_payload["count"], 2)
         self.assertEqual(
             contribution_payload["latest_contribution_date"], "2026-03-10"
         )
@@ -622,6 +871,10 @@ class MCPIntegrationTests(unittest.TestCase):
                 "get_stock_quote",
                 "get_kite_trade_history",
                 "get_mf_holdings",
+                "get_mf_current_valuation",
+                "search_mf_schemes",
+                "get_mf_latest_nav",
+                "get_mf_historical_nav",
                 "get_mf_latest_contribution",
                 "get_mf_transactions",
                 "search_web",
@@ -637,17 +890,47 @@ class MCPIntegrationTests(unittest.TestCase):
 
 class RoutingTests(unittest.TestCase):
     def test_gemini_stream_request_omits_unsupported_option_and_keeps_context(self) -> None:
-        first_request = main.gemini_request_options("hi", [], None)
+        first_time = datetime.fromisoformat("2026-12-31T17:15:00+05:30")
+        follow_up_time = datetime.fromisoformat("2026-12-31T17:16:00+05:30")
+        with patch("main.datetime") as clock:
+            clock.now.side_effect = [first_time, follow_up_time]
+            first_request = main.gemini_request_options("hi", [], None)
+            follow_up = main.gemini_request_options(
+                [{"type": "function_result"}], [], "interaction-123"
+            )
+
         self.assertEqual(first_request["model"], "gemini-3.5-flash-lite")
         self.assertTrue(first_request["stream"])
         self.assertNotIn("extra_body", first_request)
         self.assertNotIn("stream_function_call_arguments", first_request)
         self.assertNotIn("previous_interaction_id", first_request)
-
-        follow_up = main.gemini_request_options(
-            [{"type": "function_result"}], [], "interaction-123"
-        )
         self.assertEqual(follow_up["previous_interaction_id"], "interaction-123")
+        self.assertIn(
+            "Current date/time in Bengaluru, India (IST): "
+            "2026-12-31T17:15:00+05:30",
+            first_request["system_instruction"],
+        )
+        self.assertIn(
+            "Current date/time in Bengaluru, India (IST): "
+            "2026-12-31T17:16:00+05:30",
+            follow_up["system_instruction"],
+        )
+        normalized_instruction = " ".join(
+            first_request["system_instruction"].split()
+        )
+        self.assertIn(
+            "Do not call weather or web-search tools just to determine",
+            normalized_instruction,
+        )
+        for safeguard in (
+            "Never use margins.",
+            "ask the user to confirm the exact scheme before fetching any NAV",
+            "never fetch unbounded history",
+            'mode="all_trades"',
+            "only for today's fills",
+            "Reveal folio numbers only when specifically asked.",
+        ):
+            self.assertIn(safeguard, normalized_instruction)
 
     def test_nested_api_error_message_is_reported_instead_of_taskgroup_summary(self) -> None:
         api_error = RuntimeError("Invalid JSON payload received. Unknown name.")

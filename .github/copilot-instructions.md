@@ -17,7 +17,8 @@
 - Put Kite OAuth storage and OS credential-store handling in `src/kite_auth.py`.
 - Put read-only Kite tradebook CSV parsing in `src/kite_tradebook.py`.
 - Keep local MCP tools registered in `src/mcp_server.py`; provider lookups
-  belong in `src/weather.py` and `src/stocks.py`.
+  belong in `src/weather.py`, `src/stocks.py`, and `src/mf_valuation.py`.
+  Keep MFCentral workbook parsing in `src/mf_holdings.py`.
 - Add explanatory docstrings and comments for non-obvious behavior. Avoid
   comments that merely repeat what a line of code already says.
 
@@ -37,15 +38,15 @@
 - Keep OAuth tokens encrypted with a key stored in the OS credential store.
   Fail clearly if a secure credential backend is unavailable; never fall back
   to plaintext OAuth storage.
-- Do not make live Gemini, Alpha Vantage, Open-Meteo, or Kite requests during
-  tests. Mock external responses and credentials.
+- Do not make live Gemini, Alpha Vantage, Open-Meteo, Tavily, MFAPI, or Kite
+  requests during tests. Mock external responses and credentials.
 
 ## Validation
 
 Run these checks after Python changes:
 
 ```powershell
-.\.venv\Scripts\python.exe -m py_compile main.py src\mcp_server.py src\weather.py src\stocks.py src\mcp_tools.py src\gemini_stream.py src\kite_auth.py src\kite_tradebook.py
+.\.venv\Scripts\python.exe -m py_compile main.py src\mcp_server.py src\weather.py src\stocks.py src\mcp_tools.py src\gemini_stream.py src\kite_auth.py src\kite_tradebook.py src\mf_holdings.py src\mf_valuation.py src\web_search.py
 .\.venv\Scripts\python.exe -m unittest -v
 ```
 
