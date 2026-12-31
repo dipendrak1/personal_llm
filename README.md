@@ -2,7 +2,7 @@
 
 A Python terminal finance-analysis and chat app powered by Gemini and MCP. Ask
 about current weather, U.S. stock quotes, or Indian market data, and request a
-read-only summary of your Kite holdings.
+read-only summary of your Kite or MFCentral holdings and transaction history.
 
 ## Features
 
@@ -22,6 +22,9 @@ read-only summary of your Kite holdings.
   a dedicated folder of yearly CSV exports.
   Matching rows and Kite profile/portfolio data are sent to Gemini only when
   needed for the requested analysis.
+- Read-only MFCentral holdings and transactions from a locally configured
+  detailed-report XLSX workbook. The app can answer transaction questions from
+  the exported date range, including the latest contribution.
 - Streamed Gemini replies rendered in colorful Markdown panels with a live
   status indicator, cyan user input, and progress logs on stderr.
 
@@ -54,6 +57,7 @@ GEMINI_API_KEY=your_gemini_key
 ALPHA_VANTAGE_API_KEY=your_alpha_vantage_key
 TAVILY_API_KEY=your_tavily_api_key
 KITE_TRADEBOOK_CSV=
+MF_CAS_XLSX=C:\path\to\your\mfc_detailed_report.xlsx
 ```
 
 Keep the real `.env` private and local. The checked-in
@@ -69,6 +73,13 @@ multiple yearly CSV exports. Folder searches include top-level `.csv` files
 and combine them by trade timestamp. Keep the files outside the repository;
 the model cannot choose a file or folder path.
 The Kite export's `trade_type` and `order_execution_time` columns are supported.
+To query mutual fund data, set `MF_CAS_XLSX` to the full path of your
+MFCentral detailed-report `.xlsx` file. The workbook must contain the
+`Portfolio Details` and `Transaction Details` sheets. MFCentral may limit the
+history included in its export; answers cover only the workbook's date range.
+The app reads the workbook locally, and sends relevant results to Gemini only
+when you ask about your holdings or transactions. Folio numbers are not shown
+unless specifically requested.
 
 Start the app:
 
@@ -90,6 +101,9 @@ to end the chat.
 - `Analyze my current Kite positions without double-counting day and net views.`
 - `When did I buy and sell INFY?`
 - `Show today's executed trades for INFY.`
+- `What was my latest mutual fund contribution?`
+- `Show my mutual fund transactions for 2025, grouped by scheme.`
+- `How many units did I redeem from a specific fund?`
 - `What's being discussed online about silver today?`
 
 For Indian quotes, the assistant uses Kite's `market` tool with quote mode and
@@ -99,6 +113,9 @@ are based on data returned by Kite and do not recommend trades or provide
 personalized investment advice.
 Historical trade dates come from the configured CSV export or folder of
 exports; current-day fills come from Kite's read-only `all_trades` mode.
+MFCentral holdings come from the configured XLSX portfolio sheet. Transaction
+queries use the workbook's full transaction sheet and can be filtered by
+scheme, description, or date; the available history is limited to the export.
 
 ## Project layout
 
@@ -113,6 +130,8 @@ exports; current-day fills come from Kite's read-only `all_trades` mode.
 - [`src/kite_auth.py`](./src/kite_auth.py) — secure OS keyring and OAuth storage setup.
 - [`src/kite_tradebook.py`](./src/kite_tradebook.py) — filtered, paginated reads
   from the configured historical Kite tradebook CSV or CSV folder.
+- [`src/mf_holdings.py`](./src/mf_holdings.py) — read-only parsing of MFCentral
+  holdings and complete, filterable transaction history from XLSX.
 - [`src/weather.py`](./src/weather.py) and [`src/stocks.py`](./src/stocks.py) — provider
   lookups for local MCP tools.
 - [`src/web_search.py`](./src/web_search.py) — Tavily public-web context
@@ -128,7 +147,7 @@ exports; current-day fills come from Kite's read-only `all_trades` mode.
 Compile the application and helper modules:
 
 ```powershell
-.\.venv\Scripts\python.exe -m py_compile main.py src\mcp_server.py src\weather.py src\stocks.py src\mcp_tools.py src\gemini_stream.py src\kite_auth.py src\kite_tradebook.py src\web_search.py
+.\.venv\Scripts\python.exe -m py_compile main.py src\mcp_server.py src\weather.py src\stocks.py src\mcp_tools.py src\gemini_stream.py src\kite_auth.py src\kite_tradebook.py src\mf_holdings.py src\web_search.py
 ```
 
 Run the mocked test suite:
